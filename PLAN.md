@@ -1,7 +1,7 @@
 # feed_digest → actionable threat intelligence
 
-Working plan for the `feat/threat-intelligence` branch. Status is current as of the Phase 1
-backbone landing.
+Working plan for the `feat/threat-intelligence` branch. Status is current as of Phase 1
+landing complete.
 
 ---
 
@@ -98,9 +98,9 @@ These five commitments matter more than any individual table.
 | `events.py` | event CRUD, fact ledger, lifecycle, `reconcile_events()` | Phase 3 |
 | `actions.py` | derivation, grounding checks, lifecycle | Phase 3 |
 | `stats.py` | `daily_metrics` upsert, `baseline()` wiring | Phase 3 |
-| `kb.py` | CLI: show / list / merge / split / alias / fact / actions / audit | Phase 2–3 |
-| `relevance.py` | today's article-centric pipeline, moved verbatim | Phase 1, pending |
-| `digest.py` | argparse + `main()` orchestration only | shrinks to ~150 lines |
+| `kb.py` | CLI, read-only. `articles --since` **done**; show / merge / split / alias / audit | Phase 2–3 |
+| `relevance.py` | the article-centric pipeline, on typed LLM I/O | **done** (deleted at Phase 4) |
+| `digest.py` | argparse + `main()` orchestration only | **done** — 128 statements |
 
 ---
 
@@ -177,8 +177,14 @@ byte-identical, 77 `articles` backfill, `first_seen_at` takes the earlier timest
 3. never emitted, or silence > 26h → `recovery_max_silence`
 4. else → `outside_window`
 
-> **Ordering constraint.** The cron change must land *after* `should_emit` is wired into `main()`.
-> A 4-hourly cron against the current code emails clients six times a day.
+> **Ordering constraint, now satisfied.** The cron change had to land *after* `should_emit`
+> was wired into `main()`; a 4-hourly cron against the pre-Phase-1 code emailed clients six
+> times a day. Both landed together.
+>
+> **First run after deployment emails immediately.** `runs` is empty, so `last_emission` is
+> None and the recovery arm fires whatever the clock says. That is intended — a box that has
+> never emitted is indistinguishable from one that has been down — but it means the first
+> deploy sends a digest there and then.
 
 ---
 
@@ -197,23 +203,45 @@ byte-identical, 77 `articles` backfill, `first_seen_at` takes the earlier timest
 Plus `Makefile`, `.coveragerc`, and a `.gitignore` that actually covers WAL sidecars, migration
 backups and shadow/replay databases.
 
-### Phase 1 — article store and typed LLM I/O 🟡 in progress
+### Phase 1 — article store and typed LLM I/O ✅ complete
 
-Done: `store.py`, `llm.py`, `fetcher.py`, and the eight pure decision modules.
+`store.py`, `llm.py`, `fetcher.py`, the eight pure decision modules, and:
 
-Remaining:
-- [ ] Wire `should_emit` into `main()`; add `email.urgent_to` to config
-- [ ] Move the article-centric pipeline out of `digest.py` into `relevance.py` (pure move)
-- [ ] Convert the four prompts to `llm.ask` with pydantic schemas
-- [ ] Delete `strip_code_fences`, `first_text`, `init_db`, `filter_unseen`, `mark_seen`,
-      `record_sent`, `cleanup_old_seen` from `digest.py` — `store.py` and `llm.py` own these now
-- [ ] `kb.py articles --since`
-- [ ] **Then** update the cron in `DEPLOY.sh`
+- [x] `should_emit` wired into `main()`; `email.urgent_to` in both configs (unread until Phase 3)
+- [x] The article pipeline moved to `relevance.py`, all four prompts on `llm.ask` /
+      `llm.ask_text` with pydantic schemas
+- [x] `strip_code_fences`, `first_text`, `init_db`, `filter_unseen`, `mark_seen`, `record_sent`,
+      `cleanup_old_seen` deleted — `store.py` and `llm.py` own these now
+- [x] `kb.py articles --since` (read-only, `mode=ro`)
+- [x] `DEPLOY.sh` cron → `0 0,4,8,12,16,20 * * *`
 
-Ship this before Phase 2: the 30-day body buffer is what makes a changed extraction prompt
-re-runnable over recent history, and that clock only starts when it lands.
+`digest.py` is 128 statements of orchestration. 792 tests, 100% coverage, `black` and `bandit`
+clean.
 
-**Observable difference:** the email is byte-for-byte identical. The citation store starts growing.
+**Ingest and emission are now separate.** Every run fetches, dedups against `articles` and
+prunes bodies. Only a run the schedule clears runs the LLM stages, and it works from
+`store.pending_articles` — everything unsent within a two-day window — so articles ingested at
+12:00 are scored and emailed by the 04:00 run. The window exists because migration 1→2
+backfills ~60 legacy rows with `sent_at IS NULL`; without it the first digest after deployment
+would email five months of archive. Verified against a copy of the live database: 0 pending.
+
+**Order of writes on the emission path.** Relevance verdicts and summaries are persisted
+*before* the email is sent, so a Mailgun failure costs nothing to retry. `sent_at` is stamped
+only after `send_digest` returns, and only for articles actually in the email, in the same
+transaction as `runs.emitted` (`store.record_delivery`). `sent_at` never claims something that
+was not delivered.
+
+**Deviation from "byte-for-byte identical".** The per-category cap moved out of
+`score_relevance` and into `digest._select`. Capping at scoring time kept whichever articles the
+model happened to list first — input order, so oldest-first — and then wrote the surplus off as
+`relevant = 0` permanently. The cap is now applied newest-first at emission, and an article that
+loses it keeps `relevant = 1` and is reconsidered on the next run inside its window. A busy
+category therefore costs slightly more summary tokens over two days. That is the point.
+
+**Deferred deliberately.** `INTRO_SYSTEM` still tells the model to "be direct and urgent" about
+breaches — the salience inflation named in §1. It is fixed in Phase 3, when `stats.py` can hand
+the prompt a grounded baseline block instead. Removing the instruction without giving the model
+something to reason from would only change which ungrounded adjective it reaches for.
 
 ### Phase 2 — knowledge base and dossiers, invisible ⬜
 
