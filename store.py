@@ -1,5 +1,6 @@
 """Owns the digest database: connections, schema version and migrations."""
 
+import json
 import os
 import sqlite3
 from collections.abc import Callable
@@ -693,6 +694,42 @@ def mark_sent(con: sqlite3.Connection, article_ids, now: datetime) -> None:
     con.commit()
 
 
+_ARTICLE_VIEW = (
+    "article_id, url, title, source, category, published_at, snippet,"
+    " relevant, reason, summary"
+)
+
+
+def _article_view(row: sqlite3.Row) -> dict:
+    return {
+        "id": row["article_id"],
+        "url": row["url"],
+        "title": row["title"],
+        "source": row["source"],
+        "category": row["category"],
+        "published_at": row["published_at"],
+        "snippet": row["snippet"] or "",
+        "relevant": row["relevant"],
+        "reason": row["reason"] or "",
+        "summary": row["summary"] or "",
+    }
+
+
+def _windowed(
+    con: sqlite3.Connection,
+    columns: str,
+    unstamped: str,
+    now: datetime,
+    max_age: timedelta,
+) -> list[sqlite3.Row]:
+    return con.execute(
+        f"SELECT {columns} FROM articles"  # nosec B608
+        f" WHERE {unstamped} IS NULL AND first_seen_at >= ?"
+        " ORDER BY first_seen_at, article_id",
+        (_as_utc(now - max_age).isoformat(),),
+    ).fetchall()
+
+
 def pending_articles(
     con: sqlite3.Connection, now: datetime, max_age: timedelta = DEFAULT_PENDING_AGE
 ) -> list[dict]:
@@ -701,29 +738,41 @@ def pending_articles(
     `first_seen_at` is stored as a UTC ISO string and compared as text, so the
     cutoff is normalised to UTC before the query; a naive `now` is read as UTC.
     """
-    rows = con.execute(
-        "SELECT article_id, url, title, source, category, published_at, snippet,"
-        " relevant, reason, summary FROM articles"
-        " WHERE sent_at IS NULL AND first_seen_at >= ?"
-        " ORDER BY first_seen_at, article_id",
-        (_as_utc(now - max_age).isoformat(),),
-    ).fetchall()
+    rows = _windowed(con, _ARTICLE_VIEW, "sent_at", now, max_age)
 
-    return [
-        {
-            "id": row["article_id"],
-            "url": row["url"],
-            "title": row["title"],
-            "source": row["source"],
-            "category": row["category"],
-            "published_at": row["published_at"],
-            "snippet": row["snippet"] or "",
-            "relevant": row["relevant"],
-            "reason": row["reason"] or "",
-            "summary": row["summary"] or "",
-        }
-        for row in rows
-    ]
+    return [_article_view(row) for row in rows]
+
+
+def articles_for_extraction(
+    con: sqlite3.Connection, now: datetime, max_age: timedelta = DEFAULT_PENDING_AGE
+) -> list[dict]:
+    """Return articles inside the window that have not been extracted yet, oldest first.
+
+    Extraction is independent of emission: an article the reader was already sent
+    still needs parsing, and one that never cleared relevance may still be the
+    first report of an event.
+    """
+    rows = _windowed(con, f"{_ARTICLE_VIEW}, body", "extracted_at", now, max_age)
+
+    return [{**_article_view(row), "body": row["body"] or ""} for row in rows]
+
+
+def mark_extracted(con: sqlite3.Connection, article_id: str, now: datetime) -> None:
+    """Record that the article has been parsed into entities and facts."""
+    con.execute(
+        "UPDATE articles SET extracted_at = ? WHERE article_id = ?",
+        (now.isoformat(), article_id),
+    )
+    con.commit()
+
+
+def mark_resolved(con: sqlite3.Connection, article_id: str, now: datetime) -> None:
+    """Record that the article's mentions have been resolved to entities."""
+    con.execute(
+        "UPDATE articles SET resolved_at = ? WHERE article_id = ?",
+        (now.isoformat(), article_id),
+    )
+    con.commit()
 
 
 def prune_bodies(con: sqlite3.Connection, now: datetime, days: int = 30) -> int:
@@ -764,3 +813,235 @@ def canonical_entity_id(con: sqlite3.Connection, entity_id: int) -> int:
     raise MergeCycleError(
         f"merge chain deeper than {_MAX_MERGE_DEPTH} from {entity_id}"
     )
+
+
+_MERGED_SET = """
+WITH RECURSIVE absorbed(entity_id) AS (
+    SELECT ?
+    UNION
+    SELECT e.entity_id FROM entities e
+    JOIN absorbed a ON e.merged_into = a.entity_id
+)
+SELECT entity_id FROM absorbed WHERE entity_id <> ? ORDER BY entity_id
+"""
+
+
+def merged_entity_ids(con: sqlite3.Connection, entity_id: int) -> list[int]:
+    """The surviving entity's id first, then every entity merged into it.
+
+    A merge leaves the absorbed entity's own rows carrying its old id, so a reader
+    that asks only about the survivor sees none of them. This is the id set such a
+    reader must filter on, survivor first so a caller writing new rows can take the
+    head of the list. An id the table does not hold is handed back on its own,
+    matching `canonical_entity_id`'s refusal to invent identities.
+    """
+    known = con.execute(
+        "SELECT 1 FROM entities WHERE entity_id = ?", (entity_id,)
+    ).fetchone()
+
+    if known is None:
+        return [entity_id]
+
+    canonical = canonical_entity_id(con, entity_id)
+    absorbed = con.execute(_MERGED_SET, (canonical, canonical)).fetchall()
+
+    return [canonical, *(row[0] for row in absorbed)]
+
+
+DEFAULT_DECISION_LIMIT = 200
+DEFAULT_TERM_SHARE = 0.20
+DEFAULT_TERM_LIMIT = 8
+DEFAULT_FTS_LIMIT = 50
+
+
+def log_decision(
+    con: sqlite3.Connection,
+    *,
+    run_id: int | None,
+    now: datetime,
+    scope: str,
+    decision: str,
+    method: str,
+    article_id: str | None = None,
+    mention_text: str | None = None,
+    entity_type: str | None = None,
+    candidates: list[dict] | None = None,
+    chosen_id: int | None = None,
+    created_id: int | None = None,
+    confidence: float | None = None,
+    threshold: float | None = None,
+    reasoning: str | None = None,
+    evidence: str | None = None,
+    evidence_verified: int | None = None,
+    model: str | None = None,
+    prompt_hash: str | None = None,
+    actor: str = "system",
+) -> int:
+    """Record one resolution decision and return its id."""
+    cur = con.execute(
+        "INSERT INTO decision_log (run_id, created_at, actor, scope, article_id,"
+        " mention_text, entity_type, candidates, chosen_id, created_id, decision,"
+        " method, confidence, threshold, reasoning, evidence, evidence_verified,"
+        " model, prompt_hash)"
+        " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+        (
+            run_id,
+            now.isoformat(),
+            actor,
+            scope,
+            article_id,
+            mention_text,
+            entity_type,
+            json.dumps(candidates if candidates is not None else []),
+            chosen_id,
+            created_id,
+            decision,
+            method,
+            confidence,
+            threshold,
+            reasoning,
+            evidence,
+            evidence_verified,
+            model,
+            prompt_hash,
+        ),
+    )
+    con.commit()
+
+    return cur.lastrowid
+
+
+def _decision_row(row: sqlite3.Row) -> dict:
+    record = dict(row)
+    record["candidates"] = json.loads(record["candidates"])
+
+    return record
+
+
+def decisions(
+    con: sqlite3.Connection,
+    *,
+    since: datetime | None = None,
+    scope: str | None = None,
+    max_confidence: float | None = None,
+    limit: int = DEFAULT_DECISION_LIMIT,
+) -> list[dict]:
+    """Read the log back, newest first, for kb.py audit.
+
+    `max_confidence` is the audit query that matters: every match the system was
+    not sure about. A decision that carries no confidence is not one of them.
+    """
+    clauses = []
+    params: list = []
+
+    if since is not None:
+        clauses.append("created_at >= ?")
+        params.append(_as_utc(since).isoformat())
+
+    if scope is not None:
+        clauses.append("scope = ?")
+        params.append(scope)
+
+    if max_confidence is not None:
+        clauses.append("confidence <= ?")
+        params.append(max_confidence)
+
+    where = f" WHERE {' AND '.join(clauses)}" if clauses else ""
+    rows = con.execute(
+        f"SELECT * FROM decision_log{where}"  # nosec B608
+        " ORDER BY created_at DESC, decision_id DESC LIMIT ?",
+        [*params, limit],
+    ).fetchall()
+
+    return [_decision_row(row) for row in rows]
+
+
+def _fts_quote(term: str) -> str:
+    escaped = term.replace('"', '""')
+
+    return f'"{escaped}"'
+
+
+def _term_hits(con: sqlite3.Connection, term: str, cutoff: str) -> int:
+    return con.execute(
+        "SELECT COUNT(*) FROM articles_fts"
+        " JOIN articles a ON a.rowid = articles_fts.rowid"
+        " WHERE articles_fts MATCH ? AND a.first_seen_at >= ?",
+        (_fts_quote(term), cutoff),
+    ).fetchone()[0]
+
+
+def rare_terms(
+    con: sqlite3.Connection,
+    terms,
+    since: datetime,
+    *,
+    max_share: float = DEFAULT_TERM_SHARE,
+    limit: int = DEFAULT_TERM_LIMIT,
+) -> list[str]:
+    """Keep the terms rare enough to discriminate, rarest first.
+
+    "security", "attack" and "researchers" match every event in the database; a
+    term that common turns the FTS signal into noise. With no corpus there is no
+    denominator and so no evidence, and nothing is kept.
+    """
+    cutoff = _as_utc(since).isoformat()
+    corpus = con.execute(
+        "SELECT COUNT(*) FROM articles WHERE first_seen_at >= ?", (cutoff,)
+    ).fetchone()[0]
+
+    if not corpus:
+        return []
+
+    counted = ((_term_hits(con, term, cutoff), term) for term in dict.fromkeys(terms))
+    kept = sorted(pair for pair in counted if pair[0] / corpus <= max_share)
+
+    return [term for _, term in kept[:limit]]
+
+
+def _normalised(ranked: dict[str, float]) -> dict[str, float]:
+    if not ranked:
+        return {}
+
+    best = min(ranked.values())
+    worst = max(ranked.values())
+    spread = worst - best
+
+    # No spread means the query separated none of the rows it returned, which is the
+    # ordinary case when exactly one row matched. Calling that a perfect match hands
+    # an incidental keyword hit the full fts arm — enough on its own to clear
+    # scoring.SHORTLIST_FLOOR — so it is scored as the evidence it is: none.
+    if not spread:
+        return {article_id: 0.0 for article_id in ranked}
+
+    return {article_id: (worst - rank) / spread for article_id, rank in ranked.items()}
+
+
+def fts_scores(
+    con: sqlite3.Connection,
+    terms,
+    *,
+    exclude_article_id: str | None = None,
+    limit: int = DEFAULT_FTS_LIMIT,
+) -> dict[str, float]:
+    """Map article_id -> normalised 0..1 relevance for an OR query over the terms.
+
+    bm25 scores are negative-better, so they are min-max inverted here: the best
+    row is 1.0, which is what scoring.Signals.fts_score expects.
+    """
+    if not terms:
+        return {}
+
+    rows = con.execute(
+        "SELECT a.article_id, bm25(articles_fts) AS bm25_score FROM articles_fts"
+        " JOIN articles a ON a.rowid = articles_fts.rowid"
+        " WHERE articles_fts MATCH ? AND a.article_id IS NOT ?"
+        " ORDER BY bm25_score LIMIT ?",
+        (
+            " OR ".join(_fts_quote(term) for term in terms),
+            exclude_article_id,
+            limit,
+        ),
+    ).fetchall()
+
+    return _normalised({row["article_id"]: row["bm25_score"] for row in rows})

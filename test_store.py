@@ -1,5 +1,6 @@
 """Tests for store.py — connection setup, schema versioning and migrations."""
 
+import json
 import os
 import sqlite3
 import tempfile
@@ -8,6 +9,7 @@ from datetime import datetime, timedelta, timezone
 from unittest import mock
 
 import naming
+import scoring
 import store
 
 _LEGACY_SEEN_DDL = """
@@ -1027,6 +1029,50 @@ class TestCanonicalEntityId(_StoreTest):
             store.canonical_entity_id(con, 404)
 
 
+class TestMergedEntityIds(_StoreTest):
+
+    def test_an_unmerged_entity_is_the_whole_set(self):
+        con = self._ready_db()
+        _add_entity(con, 1)
+
+        self.assertEqual(store.merged_entity_ids(con, 1), [1])
+
+    def test_the_survivor_comes_first_and_carries_what_it_absorbed(self):
+        con = self._ready_db()
+        _add_entity(con, 5)
+        _add_entity(con, 1, merged_into=5)
+        _add_entity(con, 3, merged_into=5)
+
+        self.assertEqual(store.merged_entity_ids(con, 5), [5, 1, 3])
+
+    def test_an_absorbed_entity_asks_the_question_its_survivor_answers(self):
+        con = self._ready_db()
+        _add_entity(con, 5)
+        _add_entity(con, 1, merged_into=5)
+
+        self.assertEqual(store.merged_entity_ids(con, 1), [5, 1])
+
+    def test_a_chain_of_merges_collapses_onto_the_last_survivor(self):
+        con = self._ready_db()
+        _merge_chain(con, 3)
+
+        self.assertEqual(store.merged_entity_ids(con, 3), [3, 1, 2])
+
+    def test_an_entity_the_table_does_not_hold_is_its_own_set(self):
+        con = self._ready_db()
+
+        self.assertEqual(store.merged_entity_ids(con, 404), [404])
+
+    def test_a_merge_cycle_is_still_rejected(self):
+        con = self._ready_db()
+        _add_entity(con, 1)
+        _add_entity(con, 2, merged_into=1)
+        con.execute("UPDATE entities SET merged_into = 2 WHERE entity_id = 1")
+
+        with self.assertRaises(store.MergeCycleError):
+            store.merged_entity_ids(con, 1)
+
+
 def _legacy_corpus():
     seen = [
         (f"https://example.com/seen-{n}", f"2026-02-{n + 1:02d}T00:00:00+00:00")
@@ -1569,6 +1615,48 @@ class TestWritesAreDurable(_StoreTest):
             .fetchone()[0]
         )
 
+    def test_a_logged_decision_is_visible_to_another_connection(self):
+        con, path = self._file_db()
+
+        decision_id = store.log_decision(
+            con, run_id=None, now=_NOW, scope="entity", decision="new", method="exact"
+        )
+
+        self.assertEqual(
+            self._reader(path)
+            .execute(
+                "SELECT scope FROM decision_log WHERE decision_id = ?", (decision_id,)
+            )
+            .fetchone()[0],
+            "entity",
+        )
+
+    def test_an_extraction_stamp_is_visible_to_another_connection(self):
+        con, path = self._file_db()
+        store.upsert_article(con, _article(article_id="a"), None, _NOW)
+
+        store.mark_extracted(con, "a", _NOW)
+
+        self.assertEqual(
+            self._reader(path)
+            .execute("SELECT extracted_at FROM articles WHERE article_id = 'a'")
+            .fetchone()[0],
+            _NOW.isoformat(),
+        )
+
+    def test_a_resolution_stamp_is_visible_to_another_connection(self):
+        con, path = self._file_db()
+        store.upsert_article(con, _article(article_id="a"), None, _NOW)
+
+        store.mark_resolved(con, "a", _NOW)
+
+        self.assertEqual(
+            self._reader(path)
+            .execute("SELECT resolved_at FROM articles WHERE article_id = 'a'")
+            .fetchone()[0],
+            _NOW.isoformat(),
+        )
+
 
 class TestVariableBudget(_StoreTest):
 
@@ -2041,6 +2129,849 @@ class TestPendingArticles(_StoreTest):
 
         self.assertEqual(row["id"], "https://example.com/legacy")
         self.assertEqual(row["snippet"], "")
+
+
+def _decision(**overrides):
+    fields = {
+        "run_id": None,
+        "now": _NOW,
+        "scope": "entity",
+        "decision": "match",
+        "method": "alias_exact",
+    }
+    fields.update(overrides)
+
+    return fields
+
+
+class TestLogDecision(_StoreTest):
+
+    def test_a_decision_records_every_column_the_audit_reads(self):
+        con = self._ready_db()
+        run_id = store.start_run(con, _NOW)
+        store.upsert_article(con, _article(article_id="a"), run_id, _NOW)
+
+        decision_id = store.log_decision(
+            con,
+            run_id=run_id,
+            now=_NOW,
+            scope="event",
+            decision="match",
+            method="llm_adjudication",
+            article_id="a",
+            mention_text="Fortinet",
+            entity_type="vendor",
+            candidates=[{"event_id": 7, "score": 0.62}],
+            chosen_id=7,
+            created_id=None,
+            confidence=0.62,
+            threshold=0.75,
+            reasoning="Same CVE and vendor.",
+            evidence="a verbatim span",
+            evidence_verified=1,
+            model="claude-sonnet-5",
+            prompt_hash="abc123",
+            actor="manual",
+        )
+
+        row = con.execute(
+            "SELECT * FROM decision_log WHERE decision_id = ?", (decision_id,)
+        ).fetchone()
+
+        self.assertEqual(row["run_id"], run_id)
+        self.assertEqual(row["created_at"], _NOW.isoformat())
+        self.assertEqual(row["actor"], "manual")
+        self.assertEqual(row["scope"], "event")
+        self.assertEqual(row["article_id"], "a")
+        self.assertEqual(row["mention_text"], "Fortinet")
+        self.assertEqual(row["entity_type"], "vendor")
+        self.assertEqual(
+            json.loads(row["candidates"]), [{"event_id": 7, "score": 0.62}]
+        )
+        self.assertEqual(row["chosen_id"], 7)
+        self.assertIsNone(row["created_id"])
+        self.assertEqual(row["decision"], "match")
+        self.assertEqual(row["method"], "llm_adjudication")
+        self.assertEqual(row["confidence"], 0.62)
+        self.assertEqual(row["threshold"], 0.75)
+        self.assertEqual(row["reasoning"], "Same CVE and vendor.")
+        self.assertEqual(row["evidence"], "a verbatim span")
+        self.assertEqual(row["evidence_verified"], 1)
+        self.assertEqual(row["model"], "claude-sonnet-5")
+        self.assertEqual(row["prompt_hash"], "abc123")
+
+    def test_each_decision_gets_its_own_id(self):
+        con = self._ready_db()
+
+        first = store.log_decision(con, **_decision())
+        second = store.log_decision(con, **_decision())
+
+        self.assertNotEqual(first, second)
+
+    def test_a_sparse_decision_defaults_to_a_system_actor_and_no_candidates(self):
+        con = self._ready_db()
+
+        decision_id = store.log_decision(con, **_decision())
+
+        row = con.execute(
+            "SELECT * FROM decision_log WHERE decision_id = ?", (decision_id,)
+        ).fetchone()
+
+        self.assertEqual(row["actor"], "system")
+        self.assertEqual(row["candidates"], "[]")
+        self.assertIsNone(row["run_id"])
+        self.assertIsNone(row["article_id"])
+        self.assertIsNone(row["confidence"])
+        self.assertIsNone(row["evidence_verified"])
+
+    def test_an_empty_candidate_list_is_stored_as_an_empty_json_list(self):
+        con = self._ready_db()
+
+        decision_id = store.log_decision(con, **_decision(candidates=[]))
+
+        self.assertEqual(
+            con.execute(
+                "SELECT candidates FROM decision_log WHERE decision_id = ?",
+                (decision_id,),
+            ).fetchone()[0],
+            "[]",
+        )
+
+    def test_the_shortlist_survives_the_round_trip_as_json(self):
+        con = self._ready_db()
+        shortlist = [
+            {"event_id": 3, "score": 0.81, "signals": {"shared_cve": True}},
+            {"event_id": 9, "score": 0.34, "signals": {"shared_cve": False}},
+        ]
+
+        store.log_decision(con, **_decision(candidates=shortlist))
+
+        stored = con.execute("SELECT candidates FROM decision_log").fetchone()[0]
+
+        self.assertEqual(json.loads(stored), shortlist)
+
+    def test_an_out_of_vocabulary_value_is_refused_by_the_schema(self):
+        rejected = (
+            ("scope", {"scope": "vibes"}),
+            ("decision", {"decision": "probably"}),
+            ("actor", {"actor": "robot"}),
+        )
+
+        for column, override in rejected:
+            with self.subTest(column=column):
+                con = self._ready_db()
+
+                with self.assertRaises(sqlite3.IntegrityError):
+                    store.log_decision(con, **_decision(**override))
+
+                self.assertEqual(
+                    con.execute("SELECT COUNT(*) FROM decision_log").fetchone()[0], 0
+                )
+
+    def test_the_documented_vocabularies_are_accepted(self):
+        con = self._ready_db()
+
+        for scope in ("entity", "event", "alias", "event_merge"):
+            for decision in (
+                "match",
+                "new",
+                "uncertain_split",
+                "abstain",
+                "merge",
+                "reject",
+            ):
+                with self.subTest(scope=scope, decision=decision):
+                    store.log_decision(con, **_decision(scope=scope, decision=decision))
+
+        self.assertEqual(
+            con.execute("SELECT COUNT(*) FROM decision_log").fetchone()[0], 24
+        )
+
+    def test_a_decision_cannot_cite_an_article_that_does_not_exist(self):
+        con = self._ready_db()
+
+        with self.assertRaises(sqlite3.IntegrityError):
+            store.log_decision(con, **_decision(article_id="nope"))
+
+
+class TestDecisions(_StoreTest):
+
+    def _log(self, con, when, **overrides):
+        return store.log_decision(con, **_decision(now=when, **overrides))
+
+    def test_an_empty_log_reads_back_as_nothing(self):
+        self.assertEqual(store.decisions(self._ready_db()), [])
+
+    def test_decisions_come_back_newest_first(self):
+        con = self._ready_db()
+        middle = self._log(con, _NOW - timedelta(hours=1), mention_text="middle")
+        oldest = self._log(con, _NOW - timedelta(hours=9), mention_text="oldest")
+        newest = self._log(con, _NOW, mention_text="newest")
+
+        ids = [row["decision_id"] for row in store.decisions(con)]
+
+        self.assertEqual(ids, [newest, middle, oldest])
+
+    def test_decisions_sharing_a_moment_keep_the_later_write_first(self):
+        con = self._ready_db()
+        first = self._log(con, _NOW)
+        second = self._log(con, _NOW)
+
+        ids = [row["decision_id"] for row in store.decisions(con)]
+
+        self.assertEqual(ids, [second, first])
+
+    def test_the_candidate_shortlist_comes_back_decoded(self):
+        con = self._ready_db()
+        self._log(con, _NOW, candidates=[{"event_id": 4, "score": 0.5}])
+
+        self.assertEqual(
+            store.decisions(con)[0]["candidates"], [{"event_id": 4, "score": 0.5}]
+        )
+
+    def test_a_decision_without_candidates_reads_back_as_an_empty_list(self):
+        con = self._ready_db()
+        self._log(con, _NOW)
+
+        self.assertEqual(store.decisions(con)[0]["candidates"], [])
+
+    def test_a_row_carries_the_columns_the_audit_prints(self):
+        con = self._ready_db()
+        self._log(
+            con,
+            _NOW,
+            scope="event_merge",
+            decision="merge",
+            method="llm_adjudication",
+            mention_text="Fortinet",
+            chosen_id=7,
+            confidence=0.93,
+            reasoning="Same CVE.",
+        )
+
+        row = store.decisions(con)[0]
+
+        self.assertEqual(row["created_at"], _NOW.isoformat())
+        self.assertEqual(row["scope"], "event_merge")
+        self.assertEqual(row["decision"], "merge")
+        self.assertEqual(row["method"], "llm_adjudication")
+        self.assertEqual(row["mention_text"], "Fortinet")
+        self.assertEqual(row["chosen_id"], 7)
+        self.assertEqual(row["confidence"], 0.93)
+        self.assertEqual(row["reasoning"], "Same CVE.")
+
+    def test_only_the_decisions_since_the_cutoff_are_returned(self):
+        con = self._ready_db()
+        self._log(con, _NOW - timedelta(days=3), mention_text="old")
+        recent = self._log(con, _NOW - timedelta(hours=1), mention_text="recent")
+
+        rows = store.decisions(con, since=_NOW - timedelta(days=1))
+
+        self.assertEqual([row["decision_id"] for row in rows], [recent])
+
+    def test_a_decision_exactly_at_the_cutoff_is_returned(self):
+        con = self._ready_db()
+        cutoff = _NOW - timedelta(days=1)
+        self._log(con, cutoff)
+        self._log(con, cutoff - timedelta(microseconds=1))
+
+        self.assertEqual(len(store.decisions(con, since=cutoff)), 1)
+
+    def test_the_cutoff_depends_on_the_instant_not_on_how_it_is_written(self):
+        con = self._ready_db()
+        cutoff = _NOW - timedelta(days=1)
+        self._log(con, cutoff)
+
+        for label, when in (
+            ("utc", cutoff),
+            ("offset", cutoff.astimezone(timezone(timedelta(hours=2)))),
+            ("naive", cutoff.replace(tzinfo=None)),
+        ):
+            with self.subTest(since=label):
+                self.assertEqual(len(store.decisions(con, since=when)), 1)
+
+    def test_a_scope_filter_keeps_only_that_scope(self):
+        con = self._ready_db()
+        merge = self._log(con, _NOW, scope="event_merge", decision="merge")
+        self._log(con, _NOW, scope="entity")
+
+        rows = store.decisions(con, scope="event_merge")
+
+        self.assertEqual([row["decision_id"] for row in rows], [merge])
+
+    def test_the_uncertain_matches_are_the_ones_at_or_below_the_ceiling(self):
+        con = self._ready_db()
+        unsure = self._log(con, _NOW, confidence=0.80)
+        exactly = self._log(con, _NOW, confidence=0.95)
+        self._log(con, _NOW, confidence=0.96)
+
+        rows = store.decisions(con, max_confidence=0.95)
+
+        self.assertEqual(
+            sorted(row["decision_id"] for row in rows), sorted([unsure, exactly])
+        )
+
+    def test_a_decision_without_a_confidence_is_not_an_uncertain_match(self):
+        con = self._ready_db()
+        self._log(con, _NOW, confidence=None)
+
+        self.assertEqual(store.decisions(con, max_confidence=0.95), [])
+        self.assertEqual(len(store.decisions(con)), 1)
+
+    def test_the_filters_combine(self):
+        con = self._ready_db()
+        wanted = self._log(
+            con, _NOW, scope="event_merge", decision="merge", confidence=0.5
+        )
+        self._log(con, _NOW, scope="entity", confidence=0.5)
+        self._log(con, _NOW, scope="event_merge", decision="merge", confidence=0.99)
+        self._log(
+            con,
+            _NOW - timedelta(days=3),
+            scope="event_merge",
+            decision="merge",
+            confidence=0.5,
+        )
+
+        rows = store.decisions(
+            con,
+            since=_NOW - timedelta(days=1),
+            scope="event_merge",
+            max_confidence=0.9,
+        )
+
+        self.assertEqual([row["decision_id"] for row in rows], [wanted])
+
+    def test_the_limit_keeps_the_newest_decisions(self):
+        con = self._ready_db()
+        for hours in range(5):
+            self._log(con, _NOW - timedelta(hours=hours), mention_text=str(hours))
+
+        rows = store.decisions(con, limit=2)
+
+        self.assertEqual([row["mention_text"] for row in rows], ["0", "1"])
+
+    def test_the_default_limit_is_two_hundred(self):
+        con = self._ready_db()
+        for _ in range(201):
+            self._log(con, _NOW)
+
+        self.assertEqual(len(store.decisions(con)), 200)
+        self.assertEqual(len(store.decisions(con, limit=201)), 201)
+
+
+class TestArticlesForExtraction(_StoreTest):
+
+    def _ingest(self, con, article_id, first_seen_at, **fields):
+        article = {**_article(article_id=article_id), **fields}
+        store.upsert_article(con, article, None, first_seen_at)
+
+    def test_an_empty_database_has_nothing_to_extract(self):
+        self.assertEqual(store.articles_for_extraction(self._ready_db(), _NOW), [])
+
+    def test_an_extracted_article_is_not_offered_again(self):
+        con = self._ready_db()
+        self._ingest(con, "a", _NOW - timedelta(hours=1))
+        self._ingest(con, "b", _NOW - timedelta(hours=2))
+        store.mark_extracted(con, "b", _NOW)
+
+        rows = store.articles_for_extraction(con, _NOW)
+
+        self.assertEqual([row["id"] for row in rows], ["a"])
+
+    def test_an_emailed_article_still_needs_extracting(self):
+        con = self._ready_db()
+        self._ingest(con, "a", _NOW - timedelta(hours=1))
+        store.mark_sent(con, ["a"], _NOW)
+
+        self.assertEqual(store.pending_articles(con, _NOW), [])
+        self.assertEqual(
+            [row["id"] for row in store.articles_for_extraction(con, _NOW)], ["a"]
+        )
+
+    def test_an_article_the_reader_never_wanted_still_needs_extracting(self):
+        con = self._ready_db()
+        self._ingest(con, "a", _NOW - timedelta(hours=1), relevant=0)
+
+        self.assertEqual(
+            [row["id"] for row in store.articles_for_extraction(con, _NOW)], ["a"]
+        )
+
+    def test_an_article_at_the_window_edge_is_still_offered(self):
+        con = self._ready_db()
+        self._ingest(con, "at-the-edge", _NOW - store.DEFAULT_PENDING_AGE)
+
+        self.assertEqual(
+            [row["id"] for row in store.articles_for_extraction(con, _NOW)],
+            ["at-the-edge"],
+        )
+
+    def test_an_article_a_moment_past_the_window_is_dropped(self):
+        con = self._ready_db()
+        self._ingest(
+            con,
+            "a-moment-older",
+            _NOW - store.DEFAULT_PENDING_AGE - timedelta(microseconds=1),
+        )
+
+        self.assertEqual(store.articles_for_extraction(con, _NOW), [])
+
+    def test_the_default_window_is_the_published_constant(self):
+        con = self._ready_db()
+        self._ingest(con, "inside", _NOW - timedelta(days=1))
+        self._ingest(con, "outside", _NOW - timedelta(days=3))
+
+        self.assertEqual(
+            store.articles_for_extraction(con, _NOW),
+            store.articles_for_extraction(con, _NOW, store.DEFAULT_PENDING_AGE),
+        )
+        self.assertEqual(
+            [row["id"] for row in store.articles_for_extraction(con, _NOW)], ["inside"]
+        )
+
+    def test_a_custom_window_overrides_the_default(self):
+        con = self._ready_db()
+        self._ingest(con, "three-days-old", _NOW - timedelta(days=3))
+
+        self.assertEqual(store.articles_for_extraction(con, _NOW), [])
+        self.assertEqual(
+            [
+                row["id"]
+                for row in store.articles_for_extraction(con, _NOW, timedelta(days=7))
+            ],
+            ["three-days-old"],
+        )
+
+    def test_the_window_depends_on_the_instant_not_on_how_it_is_written(self):
+        con = self._ready_db()
+        self._ingest(con, "47h-old", _NOW - timedelta(hours=47))
+        two_hours_east = _NOW.astimezone(timezone(timedelta(hours=2)))
+
+        for label, when in (
+            ("utc", _NOW),
+            ("offset", two_hours_east),
+            ("naive", _NOW.replace(tzinfo=None)),
+        ):
+            with self.subTest(now=label):
+                rows = store.articles_for_extraction(con, when)
+
+                self.assertEqual([row["id"] for row in rows], ["47h-old"])
+
+    def test_articles_are_returned_oldest_first(self):
+        con = self._ready_db()
+        self._ingest(con, "newest", _NOW - timedelta(hours=1))
+        self._ingest(con, "oldest", _NOW - timedelta(hours=9))
+        self._ingest(con, "middle", _NOW - timedelta(hours=5))
+
+        rows = store.articles_for_extraction(con, _NOW)
+
+        self.assertEqual([row["id"] for row in rows], ["oldest", "middle", "newest"])
+
+    def test_articles_sharing_a_timestamp_are_ordered_by_id(self):
+        con = self._ready_db()
+        same_moment = _NOW - timedelta(hours=1)
+        for article_id in ("c", "a", "b"):
+            self._ingest(con, article_id, same_moment)
+
+        rows = store.articles_for_extraction(con, _NOW)
+
+        self.assertEqual([row["id"] for row in rows], ["a", "b", "c"])
+
+    def test_an_article_carries_the_body_extraction_reads(self):
+        con = self._ready_db()
+        self._ingest(
+            con,
+            "a",
+            _NOW - timedelta(hours=1),
+            published_at="2026-03-05T06:00:00+00:00",
+            body="The full article text.",
+        )
+
+        row = store.articles_for_extraction(con, _NOW)[0]
+
+        self.assertEqual(
+            row,
+            {
+                "id": "a",
+                "url": "a",
+                "title": "Patch Tuesday lands",
+                "source": "Dark Reading",
+                "category": "Security",
+                "published_at": "2026-03-05T06:00:00+00:00",
+                "snippet": "Microsoft shipped fixes.",
+                "body": "The full article text.",
+                "relevant": None,
+                "reason": "",
+                "summary": "",
+            },
+        )
+
+    def test_a_pruned_body_becomes_an_empty_string(self):
+        con = self._ready_db()
+        self._ingest(con, "a", _NOW - timedelta(hours=1))
+
+        self.assertEqual(store.articles_for_extraction(con, _NOW)[0]["body"], "")
+
+
+class TestPipelineMarkers(_StoreTest):
+
+    def _two_articles(self):
+        con = self._ready_db()
+        store.upsert_article(con, _article(article_id="a"), None, _NOW)
+        store.upsert_article(con, _article(article_id="b"), None, _NOW)
+
+        return con
+
+    def test_extraction_stamps_only_the_named_article(self):
+        con = self._two_articles()
+
+        store.mark_extracted(con, "a", _NOW)
+
+        rows = dict(con.execute("SELECT article_id, extracted_at FROM articles"))
+
+        self.assertEqual(rows["a"], _NOW.isoformat())
+        self.assertIsNone(rows["b"])
+
+    def test_resolution_stamps_only_the_named_article(self):
+        con = self._two_articles()
+
+        store.mark_resolved(con, "a", _NOW)
+
+        rows = dict(con.execute("SELECT article_id, resolved_at FROM articles"))
+
+        self.assertEqual(rows["a"], _NOW.isoformat())
+        self.assertIsNone(rows["b"])
+
+    def test_the_two_markers_are_independent(self):
+        con = self._two_articles()
+
+        store.mark_extracted(con, "a", _NOW)
+
+        row = con.execute(
+            "SELECT extracted_at, resolved_at FROM articles WHERE article_id = 'a'"
+        ).fetchone()
+
+        self.assertEqual(row["extracted_at"], _NOW.isoformat())
+        self.assertIsNone(row["resolved_at"])
+
+    def test_resolution_does_not_claim_extraction(self):
+        con = self._two_articles()
+
+        store.mark_resolved(con, "a", _NOW)
+
+        row = con.execute(
+            "SELECT extracted_at, resolved_at FROM articles WHERE article_id = 'a'"
+        ).fetchone()
+
+        self.assertIsNone(row["extracted_at"])
+        self.assertEqual(row["resolved_at"], _NOW.isoformat())
+
+
+class TestRareTerms(_StoreTest):
+
+    def _ingest(self, con, article_id, title, when=None, snippet=""):
+        store.upsert_article(
+            con,
+            {"id": article_id, "title": title, "snippet": snippet},
+            None,
+            _NOW - timedelta(hours=1) if when is None else when,
+        )
+
+    def _corpus(self, con, count, *, prefix="a", when=None):
+        for n in range(count):
+            self._ingest(con, f"{prefix}{n}", f"security story {n}", when=when)
+
+    def test_an_empty_corpus_keeps_nothing(self):
+        con = self._ready_db()
+
+        self.assertEqual(
+            store.rare_terms(con, ["fortinet"], _NOW - timedelta(days=7)), []
+        )
+
+    def test_no_terms_keeps_nothing(self):
+        con = self._ready_db()
+        self._corpus(con, 5)
+
+        self.assertEqual(store.rare_terms(con, [], _NOW - timedelta(days=7)), [])
+
+    def test_a_term_in_every_article_is_dropped(self):
+        con = self._ready_db()
+        self._corpus(con, 5)
+        self._ingest(con, "rare", "security Fortinet FortiGate advisory")
+
+        kept = store.rare_terms(con, ["security", "fortinet"], _NOW - timedelta(days=7))
+
+        self.assertEqual(kept, ["fortinet"])
+
+    def test_a_term_exactly_at_the_share_ceiling_is_kept(self):
+        con = self._ready_db()
+        self._corpus(con, 4)
+        self._ingest(con, "rare", "security fortinet")
+
+        self.assertEqual(
+            store.rare_terms(con, ["fortinet"], _NOW - timedelta(days=7)), ["fortinet"]
+        )
+
+    def test_a_term_a_hair_over_the_share_ceiling_is_dropped(self):
+        con = self._ready_db()
+        self._corpus(con, 3)
+        self._ingest(con, "rare", "security fortinet")
+
+        self.assertEqual(
+            store.rare_terms(con, ["fortinet"], _NOW - timedelta(days=7)), []
+        )
+
+    def test_the_share_ceiling_is_configurable(self):
+        con = self._ready_db()
+        self._corpus(con, 3)
+        self._ingest(con, "rare", "security fortinet")
+
+        self.assertEqual(
+            store.rare_terms(
+                con, ["fortinet"], _NOW - timedelta(days=7), max_share=0.25
+            ),
+            ["fortinet"],
+        )
+
+    def test_the_rarest_term_comes_first(self):
+        con = self._ready_db()
+        self._corpus(con, 20)
+        self._ingest(con, "x1", "security fortigate advisory")
+        self._ingest(con, "x2", "security fortigate roundup")
+        self._ingest(con, "x3", "security cve-2026-0001 advisory")
+
+        kept = store.rare_terms(
+            con, ["fortigate", "cve-2026-0001"], _NOW - timedelta(days=7)
+        )
+
+        self.assertEqual(kept, ["cve-2026-0001", "fortigate"])
+
+    def test_terms_that_are_equally_rare_are_ordered_alphabetically(self):
+        con = self._ready_db()
+        self._corpus(con, 20)
+        self._ingest(con, "x1", "security zebra alpha")
+
+        kept = store.rare_terms(con, ["zebra", "alpha"], _NOW - timedelta(days=7))
+
+        self.assertEqual(kept, ["alpha", "zebra"])
+
+    def test_a_repeated_term_is_only_kept_once(self):
+        con = self._ready_db()
+        self._corpus(con, 20)
+        self._ingest(con, "x1", "security fortigate")
+
+        kept = store.rare_terms(
+            con, ["fortigate", "fortigate"], _NOW - timedelta(days=7)
+        )
+
+        self.assertEqual(kept, ["fortigate"])
+
+    def test_only_the_rarest_eight_terms_survive_by_default(self):
+        con = self._ready_db()
+        self._corpus(con, 40)
+        terms = [f"term{n:02d}" for n in range(10)]
+        for n, term in enumerate(terms):
+            for copy in range(n + 1):
+                self._ingest(con, f"x{n}-{copy}", f"security {term}")
+
+        kept = store.rare_terms(con, terms, _NOW - timedelta(days=7))
+
+        self.assertEqual(kept, terms[:8])
+
+    def test_the_limit_is_configurable(self):
+        con = self._ready_db()
+        self._corpus(con, 40)
+        terms = [f"term{n:02d}" for n in range(10)]
+        for n, term in enumerate(terms):
+            for copy in range(n + 1):
+                self._ingest(con, f"x{n}-{copy}", f"security {term}")
+
+        kept = store.rare_terms(con, terms, _NOW - timedelta(days=7), limit=2)
+
+        self.assertEqual(kept, terms[:2])
+
+    def test_an_old_article_does_not_make_a_term_look_common(self):
+        con = self._ready_db()
+        old = _NOW - timedelta(days=30)
+        for n in range(20):
+            self._ingest(con, f"old{n}", "security fortigate", when=old)
+        self._corpus(con, 4)
+        self._ingest(con, "recent", "security fortigate")
+
+        kept = store.rare_terms(con, ["fortigate"], _NOW - timedelta(days=7))
+
+        self.assertEqual(kept, ["fortigate"])
+
+    def test_an_old_article_does_not_pad_the_corpus_a_term_is_measured_against(self):
+        con = self._ready_db()
+        self._corpus(con, 20, prefix="old", when=_NOW - timedelta(days=30))
+        self._corpus(con, 3)
+        self._ingest(con, "recent", "security fortigate")
+
+        kept = store.rare_terms(con, ["fortigate"], _NOW - timedelta(days=7))
+
+        self.assertEqual(kept, [])
+
+    def test_the_corpus_edge_is_inclusive(self):
+        con = self._ready_db()
+        since = _NOW - timedelta(days=7)
+        self._corpus(con, 4, when=since)
+        self._ingest(con, "at-the-edge", "security fortigate", when=since)
+
+        self.assertEqual(store.rare_terms(con, ["fortigate"], since), ["fortigate"])
+
+    def test_the_cutoff_depends_on_the_instant_not_on_how_it_is_written(self):
+        con = self._ready_db()
+        since = _NOW - timedelta(days=7)
+        self._corpus(con, 4, when=since)
+        self._ingest(con, "rare", "security fortinet", when=since)
+
+        for label, when in (
+            ("utc", since),
+            ("offset", since.astimezone(timezone(timedelta(hours=2)))),
+            ("naive", since.replace(tzinfo=None)),
+        ):
+            with self.subTest(since=label):
+                self.assertEqual(
+                    store.rare_terms(con, ["fortinet"], when), ["fortinet"]
+                )
+
+    def test_a_term_that_is_an_fts_operator_does_not_break_the_query(self):
+        con = self._ready_db()
+        self._corpus(con, 20)
+        self._ingest(con, "x1", "Fortinet AND NEAR OR NOT quoted")
+
+        kept = store.rare_terms(
+            con,
+            ["AND", "NEAR", "OR", "NOT", "*", '"', 'say "hi"', ""],
+            _NOW - timedelta(days=7),
+        )
+
+        self.assertIn("AND", kept)
+        self.assertIn("NEAR", kept)
+
+
+class TestFtsScores(_StoreTest):
+
+    def _ingest(self, con, article_id, title, snippet=""):
+        store.upsert_article(
+            con, {"id": article_id, "title": title, "snippet": snippet}, None, _NOW
+        )
+
+    def test_no_terms_never_touches_the_database(self):
+        con = self._ready_db()
+        counted = _CountingConnection(con)
+
+        self.assertEqual(store.fts_scores(counted, []), {})
+        self.assertEqual(counted.executed, 0)
+
+    def test_terms_nothing_matches_score_nothing(self):
+        con = self._ready_db()
+        self._ingest(con, "a", "Quiet week")
+
+        self.assertEqual(store.fts_scores(con, ["fortigate"]), {})
+
+    def test_a_lone_match_carries_no_discriminating_evidence(self):
+        con = self._ready_db()
+        self._ingest(con, "a", "Fortinet FortiGate advisory")
+        self._ingest(con, "b", "Quiet week")
+
+        self.assertEqual(store.fts_scores(con, ["fortigate"]), {"a": 0.0})
+
+    def test_a_lone_match_cannot_shortlist_a_candidate_on_its_own(self):
+        con = self._ready_db()
+        self._ingest(con, "a", "Fortinet FortiGate advisory")
+
+        lone = store.fts_scores(con, ["fortigate"])["a"]
+
+        self.assertLess(
+            scoring.score(scoring.Signals(fts_score=lone)), scoring.SHORTLIST_FLOOR
+        )
+
+    def test_rows_that_all_score_alike_discriminate_between_nothing(self):
+        con = self._ready_db()
+        for article_id in ("a", "b", "c"):
+            self._ingest(con, article_id, "Fortinet FortiGate advisory")
+
+        self.assertEqual(
+            store.fts_scores(con, ["fortigate"]), {"a": 0.0, "b": 0.0, "c": 0.0}
+        )
+
+    def test_the_best_match_scores_one_and_the_worst_scores_zero(self):
+        con = self._ready_db()
+        self._ingest(
+            con, "both", "Fortinet VPN flaw", snippet="Quiet operators exploit"
+        )
+        self._ingest(con, "one", "Fortinet VPN flaw", snippet="Nothing else here")
+        self._ingest(con, "other", "Quiet week", snippet="calm")
+
+        scores = store.fts_scores(con, ["fortinet", "quiet"])
+
+        self.assertEqual(scores["both"], 1.0)
+        self.assertEqual(scores["one"], 0.0)
+        self.assertGreater(scores["other"], 0.0)
+        self.assertLess(scores["other"], 1.0)
+
+    def test_every_score_lands_inside_the_unit_range(self):
+        con = self._ready_db()
+        for n in range(6):
+            self._ingest(con, f"a{n}", "Fortinet advisory " * (n + 1))
+
+        scores = store.fts_scores(con, ["fortinet", "advisory"])
+
+        self.assertEqual(len(scores), 6)
+        for article_id, value in scores.items():
+            with self.subTest(article_id=article_id):
+                self.assertGreaterEqual(value, 0.0)
+                self.assertLessEqual(value, 1.0)
+
+    def test_an_article_matching_only_one_term_still_scores(self):
+        con = self._ready_db()
+        self._ingest(con, "a", "Fortinet advisory")
+        self._ingest(con, "b", "Quiet week")
+
+        self.assertEqual(set(store.fts_scores(con, ["fortinet", "quiet"])), {"a", "b"})
+
+    def test_the_article_being_matched_is_excluded_from_its_own_candidates(self):
+        con = self._ready_db()
+        self._ingest(con, "self", "Fortinet advisory")
+        self._ingest(con, "other", "Fortinet advisory")
+
+        scores = store.fts_scores(con, ["fortinet"], exclude_article_id="self")
+
+        self.assertEqual(set(scores), {"other"})
+
+    def test_excluding_nothing_keeps_every_match(self):
+        con = self._ready_db()
+        self._ingest(con, "a", "Fortinet advisory")
+        self._ingest(con, "b", "Fortinet roundup")
+
+        self.assertEqual(set(store.fts_scores(con, ["fortinet"])), {"a", "b"})
+
+    def test_the_limit_keeps_the_best_matches(self):
+        con = self._ready_db()
+        self._ingest(
+            con, "both", "Fortinet VPN flaw", snippet="Quiet operators exploit"
+        )
+        self._ingest(con, "one", "Fortinet VPN flaw", snippet="Nothing else here")
+        self._ingest(con, "other", "Quiet week", snippet="calm")
+
+        scores = store.fts_scores(con, ["fortinet", "quiet"], limit=2)
+
+        self.assertEqual(set(scores), {"both", "other"})
+
+    def test_the_default_limit_is_fifty(self):
+        con = self._ready_db()
+        for n in range(60):
+            self._ingest(con, f"a{n:02d}", "Fortinet advisory")
+
+        self.assertEqual(len(store.fts_scores(con, ["fortinet"])), 50)
+
+    def test_a_term_that_is_an_fts_operator_does_not_break_the_query(self):
+        con = self._ready_db()
+        self._ingest(con, "a", "Fortinet AND NEAR OR NOT quoted")
+
+        self.assertEqual(store.fts_scores(con, ["AND", "*", 'say "hi"']), {"a": 0.0})
 
 
 if __name__ == "__main__":
