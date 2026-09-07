@@ -208,6 +208,46 @@ class TestFetchRssArticles(unittest.TestCase):
         self.assertEqual(articles[0]["title"], "(no title)")
 
     @patch("feeds.feedparser.parse")
+    def test_published_at_is_iso_utc(self, mock_parse):
+        pub = (datetime.now(timezone.utc) - timedelta(hours=2)).replace(
+            microsecond=0
+        )
+        mock_parse.return_value = _make_feed(
+            entries=[_make_entry(published="whatever", published_parsed=pub.timetuple())]
+        )
+
+        cfg = self._cfg(categories={"Tech": ["https://t.com/feed"]})
+        articles = fetch_rss_articles(cfg)
+
+        self.assertEqual(articles[0]["published_at"], pub.isoformat())
+        self.assertTrue(articles[0]["published_at"].endswith("+00:00"))
+
+    @patch("feeds.feedparser.parse")
+    def test_published_raw_preserves_the_feed_string(self, mock_parse):
+        mock_parse.return_value = _make_feed(
+            entries=[_make_entry(published="Sun, 01 Mar 2026 14:30:00 GMT")]
+        )
+
+        cfg = self._cfg(categories={"Tech": ["https://t.com/feed"]})
+        articles = fetch_rss_articles(cfg)
+
+        self.assertEqual(
+            articles[0]["published_raw"], "Sun, 01 Mar 2026 14:30:00 GMT"
+        )
+
+    @patch("feeds.feedparser.parse")
+    def test_published_at_is_none_without_parsed_date(self, mock_parse):
+        entry = _make_entry(published="not a date")
+        entry.published_parsed = None
+        mock_parse.return_value = _make_feed(entries=[entry])
+
+        cfg = self._cfg(categories={"Tech": ["https://t.com/feed"]})
+        articles = fetch_rss_articles(cfg)
+
+        self.assertIsNone(articles[0]["published_at"])
+        self.assertEqual(articles[0]["published_raw"], "not a date")
+
+    @patch("feeds.feedparser.parse")
     def test_default_max_articles_is_50(self, mock_parse):
         entries = [
             _make_entry(title=f"Art {i}", link=f"https://example.com/{i}")

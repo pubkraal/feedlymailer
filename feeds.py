@@ -37,12 +37,10 @@ def fetch_rss_articles(cfg: dict) -> list[dict]:
                 if not link or link in seen_urls:
                     continue
 
-                # Skip articles older than 24 hours
-                published_parsed = getattr(entry, "published_parsed", None)
-                if published_parsed:
-                    pub_dt = datetime(*published_parsed[:6], tzinfo=timezone.utc)
-                    if datetime.now(timezone.utc) - pub_dt > MAX_AGE:
-                        continue
+                # Skip articles older than the ingest window
+                pub_dt = _parse_published(entry)
+                if pub_dt and datetime.now(timezone.utc) - pub_dt > MAX_AGE:
+                    continue
 
                 seen_urls.add(link)
 
@@ -57,7 +55,8 @@ def fetch_rss_articles(cfg: dict) -> list[dict]:
                         "url": link,
                         "source": feed_title,
                         "category": category,
-                        "published": published,
+                        "published_raw": published,
+                        "published_at": pub_dt.isoformat() if pub_dt else None,
                         "snippet": _strip_html(summary)[:800],
                     }
                 )
@@ -70,6 +69,18 @@ def fetch_rss_articles(cfg: dict) -> list[dict]:
     )
 
     return articles
+
+
+def _parse_published(entry) -> datetime | None:
+    """Return the entry's publication time as an aware UTC datetime, or None."""
+    parsed = getattr(entry, "published_parsed", None)
+    if not parsed:
+        return None
+
+    try:
+        return datetime(*parsed[:6], tzinfo=timezone.utc)
+    except (TypeError, ValueError):
+        return None
 
 
 def _strip_html(html: str) -> str:
