@@ -3,12 +3,27 @@ mailer.py — Send digest via Mailgun.
 """
 
 import logging
+
 import requests
 
 log = logging.getLogger(__name__)
 
+MAILGUN_EU_BASE = "https://api.eu.mailgun.net/v3"
+TIMEOUT = 15
 
-def send_digest(cfg: dict, subject: str, html: str):
+
+class SendError(Exception):
+    """Raised when a digest could not be delivered to every recipient."""
+
+
+def send_digest(cfg: dict, subject: str, html: str) -> None:
+    """Send the digest to every configured recipient.
+
+    Attempts every recipient even after one fails, then raises SendError naming
+    the failures. Callers must not record digest state unless this returns
+    normally: a partially delivered digest is retried whole on the next run,
+    which is recoverable, whereas silently marking it sent is not.
+    """
     mg = cfg["mailgun"]
     api_key = mg["api_key"]
     domain = mg["domain"]
@@ -16,26 +31,42 @@ def send_digest(cfg: dict, subject: str, html: str):
     recipients = to_raw if isinstance(to_raw, list) else [to_raw]
     from_addr = cfg["email"].get("from", f"digest@{domain}")
 
+    failures = []
     for recipient in recipients:
-        send_one(api_key, domain, from_addr, recipient, subject, html)
+        try:
+            send_one(api_key, domain, from_addr, recipient, subject, html)
+        except SendError as exc:
+            log.error("Delivery failed for %s: %s", recipient, exc)
+            failures.append(recipient)
+
+    if failures:
+        raise SendError(
+            f"delivery failed for {len(failures)} recipient(s): {', '.join(failures)}"
+        )
 
 
 def send_one(
     api_key: str, domain: str, from_addr: str, to_addr: str, subject: str, html: str
-):
-    resp = requests.post(
-        f"https://api.eu.mailgun.net/v3/{domain}/messages",
-        auth=("api", api_key),
-        data={
-            "from": from_addr,
-            "to": to_addr,
-            "subject": subject,
-            "html": html,
-        },
-        timeout=15,
-    )
+) -> None:
+    """POST one message to Mailgun. Raises SendError on any non-200 response."""
+    try:
+        resp = requests.post(
+            f"{MAILGUN_EU_BASE}/{domain}/messages",
+            auth=("api", api_key),
+            data={
+                "from": from_addr,
+                "to": to_addr,
+                "subject": subject,
+                "html": html,
+            },
+            timeout=TIMEOUT,
+        )
+    except OSError as exc:
+        raise SendError(f"request to Mailgun for {to_addr} failed: {exc}") from exc
 
-    if resp.status_code == 200:
-        log.info(f"Mailgun accepted message to {to_addr} (id={resp.json().get('id')})")
-    else:
-        log.error(f"Mailgun error {resp.status_code} for {to_addr}: {resp.text}")
+    if resp.status_code != 200:
+        raise SendError(
+            f"Mailgun returned {resp.status_code} for {to_addr}: {resp.text}"
+        )
+
+    log.info("Mailgun accepted message to %s (id=%s)", to_addr, resp.json().get("id"))

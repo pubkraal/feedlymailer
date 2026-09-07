@@ -18,7 +18,7 @@ import anthropic
 
 from config import load_config
 from feeds import fetch_rss_articles
-from mailer import send_digest
+from mailer import SendError, send_digest
 from templates import render_email
 
 log = logging.getLogger(__name__)
@@ -527,7 +527,16 @@ def main():
         intro = generate_intro(claude, with_summary, model=model)
         html = render_email(summarized, cfg, intro=intro, action_items=action_items)
         subject = f"📰 Feed Digest — {datetime.now().strftime('%d %b %Y, %H:%M')}"
-        send_digest(cfg, subject, html)
+
+        try:
+            send_digest(cfg, subject, html)
+        except SendError as exc:
+            # Leave the articles unseen so the whole digest is retried next run.
+            # A duplicate for recipients who did receive it is recoverable;
+            # silently marking an undelivered digest as sent is not.
+            log.error("Digest not delivered, state left untouched: %s", exc)
+            return
+
         record_sent(con, with_summary)
         log.info("Digest email sent.")
 

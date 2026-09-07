@@ -9,6 +9,8 @@ import httpx
 
 from datetime import datetime, timedelta, timezone
 
+from mailer import SendError
+
 from digest import (
     init_db,
     filter_unseen,
@@ -824,6 +826,60 @@ class TestMainEmailGuard(unittest.TestCase):
         main()
 
         mock_send.assert_not_called()
+
+
+class TestMainSendFailure(unittest.TestCase):
+
+    @patch("digest.cleanup_old_seen")
+    @patch("digest.record_sent")
+    @patch("digest.generate_intro", return_value="intro")
+    @patch("digest.generate_actions_and_briefs", return_value=[])
+    @patch("digest.send_digest", side_effect=SendError("mailgun down"))
+    @patch("digest.render_email", return_value="<html>digest</html>")
+    @patch("digest.summarize_articles")
+    @patch("digest.score_relevance")
+    @patch("digest.filter_unseen")
+    @patch("digest.mark_seen")
+    @patch("digest.init_db")
+    @patch("digest.fetch_rss_articles")
+    @patch("digest.load_config")
+    @patch("digest.anthropic.Anthropic")
+    def test_delivery_failure_leaves_articles_unseen(
+        self,
+        mock_anthropic,
+        mock_load_config,
+        mock_fetch,
+        mock_init_db,
+        mock_mark_seen,
+        mock_filter_unseen,
+        mock_score,
+        mock_summarize,
+        mock_render,
+        mock_send,
+        mock_actions,
+        mock_intro,
+        mock_record_sent,
+        mock_cleanup,
+    ):
+        cfg = {
+            "anthropic": {"api_key": "test"},
+            "feeds": {"categories": {"Tech": ["https://t.com/feed"]}},
+        }
+        mock_load_config.return_value = cfg
+        mock_init_db.return_value = MagicMock()
+
+        articles = [_article()]
+        mock_fetch.return_value = articles
+        mock_filter_unseen.return_value = articles
+        mock_score.return_value = (articles, [])
+        mock_summarize.return_value = [{**_article(), "summary": "A real summary."}]
+
+        main()
+
+        mock_send.assert_called_once()
+        mock_record_sent.assert_not_called()
+        mock_mark_seen.assert_not_called()
+        mock_cleanup.assert_not_called()
 
 
 class TestFeedlyFunctionsRemoved(unittest.TestCase):
