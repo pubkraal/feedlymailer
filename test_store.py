@@ -1,10 +1,12 @@
 """Tests for store.py — connection setup, schema versioning and migrations."""
 
+import gc
 import json
 import os
 import sqlite3
 import tempfile
 import unittest
+import warnings
 from datetime import datetime, timedelta, timezone
 from unittest import mock
 
@@ -120,6 +122,22 @@ class TestConnect(_StoreTest):
             con.close()
 
         self.assertEqual(mode, "wal")
+
+    def test_a_file_that_is_not_a_database_leaves_no_connection_behind(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "config.yaml")
+            with open(path, "w", encoding="utf-8") as handle:
+                handle.write("anthropic:\n  api_key: sk-not-a-database\n")
+
+            with warnings.catch_warnings(record=True) as caught:
+                warnings.simplefilter("always")
+
+                with self.assertRaises(sqlite3.DatabaseError):
+                    store.connect(path)
+
+                gc.collect()
+
+        self.assertEqual([str(warning.message) for warning in caught], [])
 
 
 class TestMigrationInventory(_StoreTest):
@@ -1029,6 +1047,42 @@ class TestCanonicalEntityId(_StoreTest):
             store.canonical_entity_id(con, 404)
 
 
+class TestDeepestAbsorbed(_StoreTest):
+
+    def test_an_entity_nothing_was_merged_into_is_its_own_deepest(self):
+        con = self._ready_db()
+        _add_entity(con, 1)
+
+        self.assertEqual(store.deepest_absorbed(con, 1), (1, 0))
+
+    def test_a_chain_reports_its_tail_and_the_hops_to_it(self):
+        con = self._ready_db()
+        _merge_chain(con, 4)
+
+        self.assertEqual(store.deepest_absorbed(con, 4), (1, 3))
+
+    def test_the_longest_branch_wins_over_a_shorter_one(self):
+        con = self._ready_db()
+        _add_entity(con, 5)
+        _add_entity(con, 4, merged_into=5)
+        _add_entity(con, 3, merged_into=4)
+        _add_entity(con, 9, merged_into=5)
+
+        self.assertEqual(store.deepest_absorbed(con, 5), (3, 2))
+
+    def test_a_chain_past_the_cap_reports_the_cap_rather_than_walking_on(self):
+        con = self._ready_db()
+        _merge_chain(con, 20)
+
+        self.assertEqual(store.deepest_absorbed(con, 20)[1], store.MAX_MERGE_DEPTH)
+
+    def test_the_question_is_asked_of_the_entity_named_and_not_its_survivor(self):
+        con = self._ready_db()
+        _merge_chain(con, 3)
+
+        self.assertEqual(store.deepest_absorbed(con, 2), (1, 1))
+
+
 class TestMergedEntityIds(_StoreTest):
 
     def test_an_unmerged_entity_is_the_whole_set(self):
@@ -1727,7 +1781,7 @@ class TestMergeCycleDetection(_StoreTest):
         con.execute("UPDATE entities SET merged_into = 2 WHERE entity_id = 1")
         counted = _CountingConnection(con)
 
-        with mock.patch.object(store, "_MAX_MERGE_DEPTH", 5000):
+        with mock.patch.object(store, "MAX_MERGE_DEPTH", 5000):
             with self.assertRaises(store.MergeCycleError):
                 store.canonical_entity_id(counted, 1)
 
@@ -2600,11 +2654,30 @@ class TestArticlesForExtraction(_StoreTest):
                 "published_at": "2026-03-05T06:00:00+00:00",
                 "snippet": "Microsoft shipped fixes.",
                 "body": "The full article text.",
+                "body_fetched_at": None,
                 "relevant": None,
                 "reason": "",
                 "summary": "",
             },
         )
+
+    def test_an_article_says_whether_its_body_was_ever_fetched(self):
+        con = self._ready_db()
+        self._ingest(con, "never-tried", _NOW - timedelta(hours=2))
+        self._ingest(
+            con,
+            "tried-once",
+            _NOW - timedelta(hours=1),
+            body_fetched_at=_NOW.isoformat(),
+        )
+
+        rows = {
+            row["id"]: row["body_fetched_at"]
+            for row in store.articles_for_extraction(con, _NOW)
+        }
+
+        self.assertIsNone(rows["never-tried"])
+        self.assertEqual(rows["tried-once"], _NOW.isoformat())
 
     def test_a_pruned_body_becomes_an_empty_string(self):
         con = self._ready_db()

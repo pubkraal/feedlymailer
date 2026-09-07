@@ -229,11 +229,8 @@ class ResolveLadderTest(_EntitiesTest):
         self.assertEqual("fortinet", self._row(product.entity_id)["name_norm"])
 
     def test_a_product_without_a_vendor_uses_the_plain_name(self):
-        microsoft = self._resolve("Microsoft", "vendor")
-        owned = self._resolve("Access", "product", vendor_id=microsoft.entity_id)
         loose = self._resolve("Access", "product")
 
-        self.assertNotEqual(owned.entity_id, loose.entity_id)
         self.assertEqual("access", self._row(loose.entity_id)["name_norm"])
         self.assertIsNone(
             self.con.execute(
@@ -1345,6 +1342,350 @@ class GenericVendorTest(_EntitiesTest):
 
         self.assertEqual(0, changed)
         self.assertEqual(0, self._row(actor.entity_id)["is_generic"])
+
+
+class ProductNameFallbackTest(_EntitiesTest):
+
+    def _products(self):
+        return self.con.execute(
+            "SELECT p.entity_id AS entity_id, e.name_norm AS name_norm,"
+            " p.vendor_id AS vendor_id FROM products p"
+            " JOIN entities e ON e.entity_id = p.entity_id ORDER BY p.entity_id"
+        ).fetchall()
+
+    def _edges(self, rel_type="possible_alias_of"):
+        return self.con.execute(
+            "SELECT * FROM relationships WHERE rel_type = ? ORDER BY rel_id",
+            (rel_type,),
+        ).fetchall()
+
+    def _event(self):
+        self.con.execute(
+            "INSERT INTO entities (entity_type, canonical_name, name_norm,"
+            " first_seen_at, last_seen_at) VALUES ('event', 'An incident', NULL, ?, ?)",
+            (NOW.isoformat(), NOW.isoformat()),
+        )
+        self.con.commit()
+
+        return self.con.execute(
+            "SELECT entity_id FROM entities WHERE entity_type = 'event'"
+        ).fetchone()[0]
+
+    def test_a_bare_name_resolves_to_the_only_vendor_qualified_product(self):
+        fortinet = self._resolve("Fortinet", "vendor")
+        owned = self._resolve("FortiOS", "product", vendor_id=fortinet.entity_id)
+
+        loose = self._resolve("FortiOS", "product")
+
+        self.assertEqual(owned.entity_id, loose.entity_id)
+        self.assertEqual("product_by_name", loose.method)
+        self.assertFalse(loose.created)
+        self.assertEqual(1, len(self._products()))
+        self.assertEqual(fortinet.entity_id, self._products()[0]["vendor_id"])
+        self.assertEqual([], self._edges())
+
+    def test_the_bare_match_is_logged_as_its_own_method(self):
+        fortinet = self._resolve("Fortinet", "vendor")
+        owned = self._resolve("FortiOS", "product", vendor_id=fortinet.entity_id)
+        before = len(self._decisions())
+
+        self._resolve("FortiOS", "product")
+
+        logged = self._decisions()
+        self.assertEqual(before + 1, len(logged))
+        row = logged[-1]
+        self.assertEqual("match", row["decision"])
+        self.assertEqual("product_by_name", row["method"])
+        self.assertEqual(owned.entity_id, row["chosen_id"])
+        self.assertEqual("product", row["entity_type"])
+        self.assertEqual("FortiOS", row["mention_text"])
+        self.assertEqual(
+            [{"entity_id": owned.entity_id, "method": "product_by_name"}],
+            json.loads(row["candidates"]),
+        )
+
+    def test_a_vendor_qualified_mention_adopts_the_bare_product_that_came_first(self):
+        loose = self._resolve("FortiOS", "product")
+        fortinet = self._resolve("Fortinet", "vendor")
+
+        owned = self._resolve("FortiOS", "product", vendor_id=fortinet.entity_id)
+
+        self.assertEqual(loose.entity_id, owned.entity_id)
+        self.assertEqual("product_by_name", owned.method)
+        self.assertFalse(owned.created)
+
+        products = self._products()
+        self.assertEqual(1, len(products))
+        self.assertEqual("fortios", products[0]["name_norm"])
+
+    def test_adopting_a_bare_product_records_the_vendor_it_was_missing(self):
+        loose = self._resolve("FortiOS", "product")
+        fortinet = self._resolve("Fortinet", "vendor")
+
+        self._resolve("FortiOS", "product", vendor_id=fortinet.entity_id)
+
+        self.assertEqual(fortinet.entity_id, self._products()[0]["vendor_id"])
+        self.assertEqual(
+            loose.entity_id,
+            self._resolve("FortiOS", "product", vendor_id=fortinet.entity_id).entity_id,
+        )
+
+    def test_a_qualified_match_records_the_vendor_the_mention_named(self):
+        fortinet = self._resolve("Fortinet", "vendor")
+        named = self._resolve("Fortinet FortiOS", "product")
+
+        owned = self._resolve("FortiOS", "product", vendor_id=fortinet.entity_id)
+
+        self.assertEqual(named.entity_id, owned.entity_id)
+        self.assertEqual("product_by_vendor", owned.method)
+        self.assertEqual(fortinet.entity_id, self._products()[0]["vendor_id"])
+
+    def test_a_bare_mention_joins_the_product_a_qualified_one_taught_its_vendor(self):
+        fortinet = self._resolve("Fortinet", "vendor")
+        named = self._resolve("Fortinet FortiOS", "product")
+        self._resolve("FortiOS", "product", vendor_id=fortinet.entity_id)
+
+        loose = self._resolve("FortiOS", "product")
+
+        self.assertEqual(named.entity_id, loose.entity_id)
+        self.assertEqual("product_by_name", loose.method)
+        self.assertEqual(1, len(self._products()))
+
+    def test_a_qualified_match_never_overwrites_the_vendor_already_recorded(self):
+        acme = self._resolve("Acme", "vendor")
+        systems = self._resolve("Acme Systems", "vendor")
+        widget = self._resolve("Widget", "product", vendor_id=acme.entity_id)
+        self._merge(acme.entity_id, systems.entity_id)
+
+        self._resolve("Widget", "product", vendor_id=systems.entity_id)
+
+        self.assertEqual(acme.entity_id, self._products()[0]["vendor_id"])
+        self.assertEqual(widget.entity_id, self._products()[0]["entity_id"])
+
+    def test_a_bare_name_two_products_claim_creates_its_own_entity(self):
+        microsoft = self._resolve("Microsoft", "vendor")
+        acme = self._resolve("Acme", "vendor")
+        theirs = self._resolve("Access", "product", vendor_id=microsoft.entity_id)
+        ours = self._resolve("Access", "product", vendor_id=acme.entity_id)
+
+        loose = self._resolve("Access", "product")
+
+        self.assertTrue(loose.created)
+        self.assertNotIn(loose.entity_id, (theirs.entity_id, ours.entity_id))
+        self.assertEqual("access", self._row(loose.entity_id)["name_norm"])
+        self.assertEqual(
+            [(loose.entity_id, theirs.entity_id), (loose.entity_id, ours.entity_id)],
+            [(row["src_id"], row["dst_id"]) for row in self._edges()],
+        )
+        self.assertEqual(
+            ["derived", "derived"], [r["provenance"] for r in self._edges()]
+        )
+
+    def test_the_ambiguous_split_logs_its_candidates(self):
+        microsoft = self._resolve("Microsoft", "vendor")
+        acme = self._resolve("Acme", "vendor")
+        theirs = self._resolve("Access", "product", vendor_id=microsoft.entity_id)
+        ours = self._resolve("Access", "product", vendor_id=acme.entity_id)
+        before = len(self._decisions())
+
+        loose = self._resolve("Access", "product")
+
+        logged = self._decisions()
+        self.assertEqual(before + 1, len(logged))
+        row = logged[-1]
+        self.assertEqual("new", row["decision"])
+        self.assertEqual("created", row["method"])
+        self.assertEqual(loose.entity_id, row["created_id"])
+        self.assertEqual(
+            [
+                {"entity_id": theirs.entity_id, "method": "product_by_name"},
+                {"entity_id": ours.entity_id, "method": "product_by_name"},
+            ],
+            json.loads(row["candidates"]),
+        )
+        self.assertIn("possible_alias_of", row["reasoning"])
+
+    def test_a_bare_name_that_matches_nothing_creates_a_product(self):
+        self._resolve("Fortinet", "vendor")
+
+        loose = self._resolve("FortiOS", "product")
+
+        self.assertTrue(loose.created)
+        self.assertEqual("fortios", self._row(loose.entity_id)["name_norm"])
+        self.assertIsNone(self._products()[0]["vendor_id"])
+        self.assertEqual([], self._edges())
+        self.assertEqual([], json.loads(self._decisions()[-1]["candidates"]))
+        self.assertIsNone(self._decisions()[-1]["reasoning"])
+
+    def test_a_later_bare_mention_does_not_clear_the_adopted_vendor(self):
+        self._resolve("FortiOS", "product")
+        fortinet = self._resolve("Fortinet", "vendor")
+        self._resolve("FortiOS", "product", vendor_id=fortinet.entity_id)
+
+        self._resolve("FortiOS", "product")
+
+        self.assertEqual(fortinet.entity_id, self._products()[0]["vendor_id"])
+
+    def test_a_mention_qualified_by_a_merged_vendors_survivor_still_matches(self):
+        acme = self._resolve("Acme", "vendor")
+        systems = self._resolve("Acme Systems", "vendor")
+        widget = self._resolve("Widget", "product", vendor_id=acme.entity_id)
+        self._merge(acme.entity_id, systems.entity_id)
+
+        again = self._resolve("Widget", "product", vendor_id=systems.entity_id)
+
+        self.assertEqual(widget.entity_id, again.entity_id)
+        self.assertEqual("product_by_name", again.method)
+        self.assertEqual(1, len(self._products()))
+
+    def test_a_third_vendor_does_not_adopt_the_product_already_split_as_ambiguous(self):
+        cisco = self._resolve("Cisco", "vendor")
+        microsoft = self._resolve("Microsoft", "vendor")
+        juniper = self._resolve("Juniper", "vendor")
+        self._resolve("Access", "product", vendor_id=cisco.entity_id)
+        self._resolve("Access", "product", vendor_id=microsoft.entity_id)
+        placeholder = self._resolve("Access", "product")
+
+        theirs = self._resolve("Access", "product", vendor_id=juniper.entity_id)
+
+        self.assertTrue(theirs.created)
+        self.assertNotEqual(placeholder.entity_id, theirs.entity_id)
+        self.assertEqual("juniper access", self._row(theirs.entity_id)["name_norm"])
+
+    def test_the_ambiguous_placeholder_keeps_the_unknown_vendor_it_was_filed_with(self):
+        cisco = self._resolve("Cisco", "vendor")
+        microsoft = self._resolve("Microsoft", "vendor")
+        juniper = self._resolve("Juniper", "vendor")
+        self._resolve("Access", "product", vendor_id=cisco.entity_id)
+        self._resolve("Access", "product", vendor_id=microsoft.entity_id)
+        placeholder = self._resolve("Access", "product")
+
+        self._resolve("Access", "product", vendor_id=juniper.entity_id)
+
+        vendors = {row["entity_id"]: row["vendor_id"] for row in self._products()}
+        self.assertIsNone(vendors[placeholder.entity_id])
+
+    def test_a_bare_mention_still_reaches_the_ambiguous_placeholder_by_name(self):
+        cisco = self._resolve("Cisco", "vendor")
+        microsoft = self._resolve("Microsoft", "vendor")
+        self._resolve("Access", "product", vendor_id=cisco.entity_id)
+        self._resolve("Access", "product", vendor_id=microsoft.entity_id)
+        placeholder = self._resolve("Access", "product")
+
+        again = self._resolve("Access", "product")
+
+        self.assertEqual(placeholder.entity_id, again.entity_id)
+        self.assertEqual("name_exact", again.method)
+
+    def test_a_retracted_ambiguity_edge_makes_the_product_adoptable_again(self):
+        cisco = self._resolve("Cisco", "vendor")
+        microsoft = self._resolve("Microsoft", "vendor")
+        juniper = self._resolve("Juniper", "vendor")
+        self._resolve("Access", "product", vendor_id=cisco.entity_id)
+        self._resolve("Access", "product", vendor_id=microsoft.entity_id)
+        placeholder = self._resolve("Access", "product")
+        self.con.execute(
+            "UPDATE relationships SET retracted_at = ? WHERE rel_type ="
+            " 'possible_alias_of'",
+            (NOW.isoformat(),),
+        )
+        self.con.commit()
+
+        theirs = self._resolve("Access", "product", vendor_id=juniper.entity_id)
+
+        self.assertEqual(placeholder.entity_id, theirs.entity_id)
+        self.assertEqual("product_by_name", theirs.method)
+
+    def test_a_product_of_another_vendor_is_not_adopted(self):
+        apple = self._resolve("Apple", "vendor")
+        google = self._resolve("Google", "vendor")
+        theirs = self._resolve("Safari", "product", vendor_id=apple.entity_id)
+
+        ours = self._resolve("Safari", "product", vendor_id=google.entity_id)
+
+        self.assertNotEqual(theirs.entity_id, ours.entity_id)
+        self.assertTrue(ours.created)
+        self.assertEqual("google safari", self._row(ours.entity_id)["name_norm"])
+        self.assertEqual([], self._edges())
+
+    def test_only_the_vendors_own_name_is_stripped_from_a_product(self):
+        microsoft = self._resolve("Microsoft", "vendor")
+        office = self._resolve(
+            "Office Access", "product", vendor_id=microsoft.entity_id
+        )
+
+        loose = self._resolve("Access", "product")
+
+        self.assertNotEqual(office.entity_id, loose.entity_id)
+        self.assertTrue(loose.created)
+        self.assertEqual([], self._edges())
+
+    def test_the_bare_fallback_looks_only_at_products(self):
+        microsoft = self._resolve("Microsoft", "vendor")
+        product = self._resolve("Access", "product", vendor_id=microsoft.entity_id)
+
+        vendor = self._resolve("Access", "vendor")
+
+        self.assertNotEqual(product.entity_id, vendor.entity_id)
+        self.assertTrue(vendor.created)
+        self.assertEqual("vendor", self._row(vendor.entity_id)["entity_type"])
+
+    def test_the_bare_fallback_resolves_a_merged_candidate_to_its_survivor(self):
+        microsoft = self._resolve("Microsoft", "vendor")
+        acme = self._resolve("Acme", "vendor")
+        winner = self._resolve("Access", "product", vendor_id=microsoft.entity_id)
+        loser = self._resolve("Access", "product", vendor_id=acme.entity_id)
+        self._merge(loser.entity_id, winner.entity_id)
+
+        loose = self._resolve("Access", "product")
+
+        self.assertEqual(winner.entity_id, loose.entity_id)
+        self.assertEqual("product_by_name", loose.method)
+        self.assertEqual([], self._edges())
+
+    def test_one_product_and_one_link_when_the_vendor_is_named_first(self):
+        event_id = self._event()
+        first = self._article("a1")
+        second = self._article("a2")
+        fortinet = self._resolve("Fortinet", "vendor", article_id=first)
+        owned = self._resolve(
+            "FortiOS", "product", article_id=first, vendor_id=fortinet.entity_id
+        )
+        loose = self._resolve("FortiOS", "product", article_id=second)
+
+        for product_id in (owned.entity_id, loose.entity_id):
+            entities.upsert_relationship(
+                self.con,
+                src_id=event_id,
+                dst_id=product_id,
+                rel_type="event_affects_product",
+                now=NOW,
+            )
+
+        self.assertEqual(1, len(self._products()))
+        self.assertEqual(1, len(self._edges("event_affects_product")))
+
+    def test_one_product_and_one_link_when_the_bare_name_comes_first(self):
+        event_id = self._event()
+        first = self._article("a1")
+        second = self._article("a2")
+        loose = self._resolve("FortiOS", "product", article_id=first)
+        fortinet = self._resolve("Fortinet", "vendor", article_id=second)
+        owned = self._resolve(
+            "FortiOS", "product", article_id=second, vendor_id=fortinet.entity_id
+        )
+
+        for product_id in (loose.entity_id, owned.entity_id):
+            entities.upsert_relationship(
+                self.con,
+                src_id=event_id,
+                dst_id=product_id,
+                rel_type="event_affects_product",
+                now=NOW,
+            )
+
+        self.assertEqual(1, len(self._products()))
+        self.assertEqual(1, len(self._edges("event_affects_product")))
 
 
 if __name__ == "__main__":

@@ -167,6 +167,93 @@ def _lookup_name(con: sqlite3.Connection, entity_type: str, key: str) -> int | N
     return store.canonical_entity_id(con, row[0])
 
 
+def _stored_key(con: sqlite3.Connection, entity_id: int) -> str:
+    return con.execute(
+        "SELECT name_norm FROM entities WHERE entity_id = ?", (entity_id,)
+    ).fetchone()[0]
+
+
+def _unqualified(name_key: str, vendor_key: str | None) -> str:
+    """The product key with the prefix its vendor contributed taken back off."""
+    prefix = f"{vendor_key} "
+
+    if vendor_key and name_key.startswith(prefix):
+        return name_key[len(prefix) :]
+
+    return name_key
+
+
+def _owner_key(con: sqlite3.Connection, vendor_id: int | None) -> str | None:
+    return None if vendor_id is None else _stored_key(con, vendor_id)
+
+
+def _other_vendors(
+    con: sqlite3.Connection, owner_id: int | None, vendor_id: int | None
+) -> bool:
+    """Whether a candidate's vendor and the mention's are both known and different."""
+    if owner_id is None or vendor_id is None:
+        return False
+
+    return store.canonical_entity_id(con, owner_id) != vendor_id
+
+
+def _already_ambiguous(con: sqlite3.Connection, entity_id: int) -> bool:
+    """Whether this product is one the ladder has already declared it cannot place."""
+    row = con.execute(
+        "SELECT 1 FROM relationships WHERE src_id = ?"
+        " AND rel_type = 'possible_alias_of' AND retracted_at IS NULL",
+        (entity_id,),
+    ).fetchone()
+
+    return row is not None
+
+
+def _products_named(
+    con: sqlite3.Connection, key: str, vendor_id: int | None
+) -> list[int]:
+    """Canonical products whose own name, with their vendor's taken off, is `key`.
+
+    A product already bound to a *different* vendor is not a candidate: two vendors
+    both ship an "Access", and a mention that named one of them said which. Vendors
+    are compared as canonical ids, but the prefix is stripped with the name the
+    qualifying row actually carried — a vendor merged since then renamed nothing.
+
+    Neither is a product the ladder already split off as ambiguous. It stands for
+    "somebody's Access, and we could not say whose", so adopting it onto the next
+    vendor to name that word would silently attribute every mention filed against
+    it — the wrong merge commitment 3 exists to refuse, logged at confidence 1.0
+    where no audit would show it. Retracting the edge makes it a candidate again.
+    """
+    rows = con.execute(
+        "SELECT p.entity_id AS entity_id, p.vendor_id AS vendor_id,"
+        " e.name_norm AS name_norm FROM products p"
+        " JOIN entities e ON e.entity_id = p.entity_id"
+        " WHERE e.name_norm = ? OR e.name_norm LIKE ?"
+        " ORDER BY p.entity_id",
+        (key, f"% {key}"),
+    ).fetchall()
+    found: list[int] = []
+
+    for row in rows:
+        owner = row["vendor_id"]
+
+        if _unqualified(row["name_norm"], _owner_key(con, owner)) != key:
+            continue
+
+        if _other_vendors(con, owner, vendor_id):
+            continue
+
+        canonical = store.canonical_entity_id(con, row["entity_id"])
+
+        if _already_ambiguous(con, canonical):
+            continue
+
+        if canonical not in found:
+            found.append(canonical)
+
+    return found
+
+
 def _vendor_context(con: sqlite3.Connection, vendor_id: int) -> tuple[int, str]:
     canonical = store.canonical_entity_id(con, vendor_id)
     row = con.execute(
@@ -250,6 +337,40 @@ def _matched(con, entity_id, method, *, name, entity_type, article_id, run_id, n
     return Resolution(entity_id=entity_id, method=method, created=False)
 
 
+def _adopt_vendor(
+    con: sqlite3.Connection, entity_id: int, vendor_id: int | None
+) -> None:
+    """Give a bare product the vendor a later article named, never overwriting one."""
+    con.execute(
+        "UPDATE products SET vendor_id = ? WHERE entity_id = ? AND vendor_id IS NULL",
+        (vendor_id, entity_id),
+    )
+
+
+def _split_reason(kin: list[int]) -> str | None:
+    if not kin:
+        return None
+
+    return (
+        f"{len(kin)} products answer to this name;"
+        " splitting and filing possible_alias_of to each"
+    )
+
+
+def _flag_possible_aliases(
+    con: sqlite3.Connection, entity_id: int, kin: list[int], now: datetime
+) -> None:
+    for candidate in kin:
+        upsert_relationship(
+            con,
+            src_id=entity_id,
+            dst_id=candidate,
+            rel_type="possible_alias_of",
+            now=now,
+            provenance="derived",
+        )
+
+
 def resolve(
     con: sqlite3.Connection,
     *,
@@ -264,8 +385,24 @@ def resolve(
     """Place a mention on an entity, creating a provisional one when nothing matches.
 
     The ladder is CVE id, then confirmed alias, then the normalised name — vendor
-    qualified for a product whose vendor is known — and finally creation. Exactly one
-    `decision_log` row is written per call.
+    qualified for a product whose vendor is known — then, for a product only, the
+    unqualified name, and finally creation. Exactly one `decision_log` row is written
+    per call.
+
+    The unqualified rung exists because a vendor named in the same article is context,
+    not identity: "FortiOS" and Fortinet's "FortiOS" are one product, and splitting
+    them costs `scoring.shared_product` its strongest non-CVE signal. It works in both
+    directions, so the knowledge base does not depend on which article arrived first —
+    a bare mention joins the sole vendor-qualified product of that name, and a
+    vendor-qualified mention joins the sole bare product of that name, keeping the
+    identity key the first arrival set and filling in the vendor it lacked. A product
+    already bound to another vendor is never joined.
+
+    Two or more products answering to the name is the case commitment 3 is about: the
+    mention gets its own entity and a `possible_alias_of` edge to each candidate, so
+    reconciliation has a worklist instead of a coin-flip merge. A product split off
+    that way is never adopted afterwards either, or the next vendor to use the word
+    would quietly inherit every mention filed against "we could not say whose".
     """
     if entity_type not in RESOLVABLE_TYPES:
         raise EntityError(f"cannot resolve entity type {entity_type!r}")
@@ -297,6 +434,7 @@ def resolve(
                 return _matched(con, found, "alias_exact", **logging)
 
     method = "name_exact"
+    bare_key = key
     vendor_canonical = None
 
     if entity_type == "product" and vendor_id is not None:
@@ -306,7 +444,24 @@ def resolve(
 
     found = _lookup_name(con, entity_type, key)
     if found is not None:
+        # The article that named the vendor is the one that can teach it: without
+        # this a product first stored under its full "Fortinet FortiOS" name keeps
+        # a null vendor, and the prefix a later bare "FortiOS" needs stripped stays
+        # part of its identity key, splitting one product into two.
+        _adopt_vendor(con, found, vendor_canonical)
+
         return _matched(con, found, method, **logging)
+
+    kin = (
+        _products_named(con, bare_key, vendor_canonical)
+        if entity_type == "product"
+        else []
+    )
+
+    if len(kin) == 1:
+        _adopt_vendor(con, kin[0], vendor_canonical)
+
+        return _matched(con, kin[0], "product_by_name", **logging)
 
     entity_id = _create(
         con,
@@ -329,7 +484,10 @@ def resolve(
         entity_type=entity_type,
         created_id=entity_id,
         confidence=1.0,
+        candidates=[{"entity_id": found, "method": "product_by_name"} for found in kin],
+        reasoning=_split_reason(kin),
     )
+    _flag_possible_aliases(con, entity_id, kin, now)
     con.commit()
 
     return Resolution(entity_id=entity_id, method="created", created=True)

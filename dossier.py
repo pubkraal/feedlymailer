@@ -292,8 +292,16 @@ def _placeholders(values) -> str:
     return ", ".join("?" * len(values))
 
 
-def _attributes(con: sqlite3.Connection, entity_type: str, entity_ids) -> dict:
-    """The subtype columns, survivor first, an absorbed row filling only the gaps."""
+def _attributes(
+    con: sqlite3.Connection, entity_type: str, entity_ids, answered=frozenset()
+) -> dict:
+    """The subtype columns, survivor first, an absorbed row filling only the gaps.
+
+    A column the fact ledger also answers is left out. The subtype tables are a
+    denormalised cache that no code path writes, so showing both would print a
+    property twice with two different values — and by commitment 4 the ledger,
+    which carries its evidence, is the one that is true.
+    """
     merged: dict = {}
 
     for entity_id in entity_ids:
@@ -303,7 +311,10 @@ def _attributes(con: sqlite3.Connection, entity_type: str, entity_ids) -> dict:
             continue
 
         for key in row.keys():
-            if key not in _SUBTYPE_KEYS and merged.get(key) is None:
+            if key in _SUBTYPE_KEYS or key in answered:
+                continue
+
+            if merged.get(key) is None:
                 merged[key] = row[key]
 
     return merged
@@ -313,7 +324,9 @@ def _linked_event_ids(
     con: sqlite3.Connection, row: sqlite3.Row, entity_ids
 ) -> list[int]:
     if row["entity_type"] == "event":
-        return [row["entity_id"]]
+        # An event is its own story, plus every event merged into it. Returning the
+        # survivor's id alone would hide exactly the timeline a merge was meant to join.
+        return list(entity_ids)
 
     statement = _LINKED_EVENTS.format(placeholders=_placeholders(entity_ids))
     rows = con.execute(statement, [*entity_ids, *entity_ids])
@@ -359,6 +372,9 @@ def load(con: sqlite3.Connection, entity_id: int) -> Dossier:
     event_ids = _linked_event_ids(con, row, entity_ids)
     holes = _placeholders(entity_ids)
 
+    facts = _for_events(con, _FACT_SELECT, event_ids)
+    answered = {fact["fact_key"] for fact in facts}
+
     return Dossier(
         entity_id=canonical_id,
         entity_type=entity_type,
@@ -366,8 +382,8 @@ def load(con: sqlite3.Connection, entity_id: int) -> Dossier:
         status=row["status"],
         is_generic=bool(row["is_generic"]),
         aliases=_rows(con, _ALIAS_SELECT.format(placeholders=holes), entity_ids),
-        attributes=_attributes(con, entity_type, entity_ids),
-        facts=_for_events(con, _FACT_SELECT, event_ids),
+        attributes=_attributes(con, entity_type, entity_ids, answered),
+        facts=facts,
         relationships=_rows(
             con,
             _RELATIONSHIP_SELECT.format(placeholders=holes),
@@ -493,13 +509,21 @@ def _quoted(evidence) -> str:
     if not evidence:
         return ""
 
-    return f' "{evidence}"'
+    return f' — "{evidence}"'
 
 
 def _fact_detail(fact: dict) -> str:
+    """Render one fact as the claim, the span that proved it, its citation, its event.
+
+    The span alone follows the dash. Putting the event title there — which is what
+    this did while every span was being dropped — reads as the quotation supporting
+    the claim, so an unevidenced fact looked like an evidenced one. The event still
+    has to be named, since one dossier collects facts from every event it touches,
+    but it is named as context and never in the quotation's place.
+    """
     return (
-        f"{_fact_line(fact)} — {fact['event_title']}"
-        f"{_cited(fact)}{_quoted(fact['evidence'])}"
+        f"{_fact_line(fact)}{_quoted(fact['evidence'])}"
+        f"{_cited(fact)} ({fact['event_title']})"
     )
 
 

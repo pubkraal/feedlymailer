@@ -7,6 +7,7 @@ from datetime import datetime, timedelta, timezone
 import anthropic
 import httpx
 
+import dossier
 import entities
 import events
 import extract
@@ -1745,6 +1746,76 @@ class TestWhatResolutionWrites(_ResolveTest):
             "SELECT is_generic FROM entities WHERE entity_type = 'vendor'"
         )
         self.assertEqual(rows[0]["is_generic"], 1)
+
+
+class TestEvidenceReachesTheLedger(_ResolveTest):
+    """Commitment 5: a span extraction verified is what the ledger cites."""
+
+    def _stored_facts(self):
+        return self._rows(
+            "SELECT fact_key, fact_value, evidence FROM event_facts ORDER BY fact_id"
+        )
+
+    def test_a_verified_span_is_written_beside_the_fact_it_proves(self):
+        self._resolve(_Client())
+
+        self.assertEqual(
+            [(row["fact_key"], row["evidence"]) for row in self._stored_facts()],
+            [("patch_status", "Fortinet has released FortiOS 7.4.7")],
+        )
+
+    def test_each_fact_carries_the_span_that_proves_it_and_no_other(self):
+        extraction = _extraction(
+            facts=[
+                _fact(evidence="Fortinet has released FortiOS 7.4.7"),
+                _fact(
+                    key="victim_org",
+                    value="Acme BV",
+                    evidence="Attackers exploited the bug before the fix landed.",
+                ),
+            ]
+        )
+
+        self._resolve(_Client(), extraction=extraction)
+
+        self.assertEqual(
+            [(row["fact_value"], row["evidence"]) for row in self._stored_facts()],
+            [
+                ("patch_available", "Fortinet has released FortiOS 7.4.7"),
+                ("Acme BV", "Attackers exploited the bug before the fix landed."),
+            ],
+        )
+
+    def test_a_fact_the_model_never_quoted_is_recorded_without_a_span(self):
+        self._resolve(_Client(), extraction=_extraction(facts=[_fact(evidence="")]))
+
+        self.assertIsNone(self._stored_facts()[0]["evidence"])
+
+    def test_a_span_travels_from_extraction_to_the_rendered_dossier(self):
+        article = self._article()
+        extraction = extract.extract(_Client(_extraction()), article)
+
+        event_id = self._resolve(_Client(), article=article, extraction=extraction)
+
+        rendered = dossier.render(dossier.load(self.con, event_id), "text")
+        self.assertIn(
+            'patch_status = patch_available — "Fortinet has released FortiOS 7.4.7"',
+            rendered,
+        )
+
+    def test_a_span_the_article_does_not_contain_never_reaches_the_dossier(self):
+        article = self._article()
+        invented = _extraction(facts=[_fact(evidence="Fortinet denied everything")])
+
+        event_id = self._resolve(
+            _Client(),
+            article=article,
+            extraction=extract.extract(_Client(invented), article),
+        )
+
+        rendered = dossier.render(dossier.load(self.con, event_id), "text")
+        self.assertEqual(self._stored_facts(), [])
+        self.assertNotIn("Fortinet denied everything", rendered)
 
 
 class TestRunningABatch(_ResolveTest):

@@ -819,6 +819,102 @@ class WhatAMergeAbsorbedTest(_DossierTest):
 
         self.assertEqual(dossier.load(self.con, survivor).attributes, {})
 
+    def _absorbed_event(self):
+        survivor = self._event("FortiOS SSL-VPN flaw")
+        loser = self._event("FortiOS VPN bug")
+        self._fact(survivor, "patch_status", "patch_available")
+        self._fact(loser, "exploitation_status", "exploited_in_wild")
+        self._entry(survivor, article_id=self._article("a1"))
+        self._entry(loser, article_id=self._article("a2"))
+        self._action(loser, fingerprint="fp2")
+        self._merge(loser, survivor)
+
+        return survivor, loser
+
+    def test_the_survivor_keeps_the_timeline_of_the_event_it_absorbed(self):
+        survivor, _ = self._absorbed_event()
+
+        loaded = dossier.load(self.con, survivor)
+
+        self.assertEqual(
+            sorted(entry["article_id"] for entry in loaded.timeline), ["a1", "a2"]
+        )
+
+    def test_the_survivor_keeps_the_facts_of_the_event_it_absorbed(self):
+        survivor, _ = self._absorbed_event()
+
+        loaded = dossier.load(self.con, survivor)
+
+        self.assertEqual(
+            sorted(fact["fact_key"] for fact in loaded.facts),
+            ["exploitation_status", "patch_status"],
+        )
+
+    def test_the_survivor_keeps_the_citations_of_the_event_it_absorbed(self):
+        survivor, _ = self._absorbed_event()
+
+        loaded = dossier.load(self.con, survivor)
+
+        self.assertEqual(
+            sorted(c["article_id"] for c in loaded.citations), ["a1", "a2"]
+        )
+
+    def test_the_survivor_keeps_the_actions_of_the_event_it_absorbed(self):
+        survivor, _ = self._absorbed_event()
+
+        loaded = dossier.load(self.con, survivor)
+
+        self.assertEqual([a["fingerprint"] for a in loaded.actions], ["fp2"])
+
+
+class LedgerWinsOverSubtypeColumnsTest(_DossierTest):
+    """A dossier must not state a property twice with two different answers."""
+
+    def _vuln_with_a_contradicting_ledger(self, **columns):
+        entity_id = self._entity("vulnerability", "CVE-2026-1234")
+        fields = {"entity_id": entity_id, "cve_id": "CVE-2026-1234"}
+        fields.update(columns)
+        self._insert("vulnerabilities", fields)
+        event_id = self._event()
+        self._rel(event_id, entity_id, "event_involves_vuln")
+        self._fact(event_id, "exploitation_status", "exploited_in_wild")
+
+        return entity_id
+
+    def test_a_column_the_ledger_also_answers_is_not_shown(self):
+        entity_id = self._vuln_with_a_contradicting_ledger()
+
+        loaded = dossier.load(self.con, entity_id)
+
+        self.assertNotIn("exploitation_status", loaded.attributes)
+        self.assertEqual([f["fact_value"] for f in loaded.facts], ["exploited_in_wild"])
+
+    def test_a_column_the_ledger_is_silent_about_is_still_shown(self):
+        entity_id = self._vuln_with_a_contradicting_ledger(patch_status="eol")
+
+        attributes = dossier.load(self.con, entity_id).attributes
+
+        self.assertEqual(attributes["patch_status"], "eol")
+        self.assertEqual(attributes["cve_id"], "CVE-2026-1234")
+
+    def test_a_ledger_value_beats_a_column_that_was_actually_set(self):
+        entity_id = self._vuln_with_a_contradicting_ledger(
+            exploitation_status="theoretical"
+        )
+
+        self.assertNotIn(
+            "exploitation_status", dossier.load(self.con, entity_id).attributes
+        )
+
+    def test_an_event_keeps_every_column_it_has(self):
+        event_id = self._event()
+        self._fact(event_id, "exploitation_status", "exploited_in_wild")
+
+        attributes = dossier.load(self.con, event_id).attributes
+
+        self.assertEqual(attributes["kind"], "vulnerability")
+        self.assertEqual(attributes["severity"], "high")
+
 
 class LinkedEventsTest(_DossierTest):
 
@@ -1310,9 +1406,76 @@ class RenderTest(_RenderTest):
 
         rendered = dossier.render(dossier.load(self.con, event_id), "text")
 
-        self.assertIn("victim_org = Acme — Fortinet breach", rendered)
+        self.assertIn("victim_org = Acme (Fortinet breach)", rendered)
         self.assertNotIn("[", rendered)
         self.assertNotIn('"', rendered)
+
+    def test_a_fact_is_rendered_with_the_span_that_proved_it(self):
+        event_id = self._event(title="Fortinet breach")
+        article_id = self._article("a1", title="Acme confirms intrusion")
+        self._fact(
+            event_id,
+            "victim_org",
+            "Acme",
+            first_article_id=article_id,
+            evidence="Acme BV confirmed the breach",
+        )
+
+        rendered = dossier.render(dossier.load(self.con, event_id), "text")
+
+        self.assertIn(
+            'victim_org = Acme — "Acme BV confirmed the breach"'
+            " [a1 Acme confirms intrusion] (Fortinet breach)",
+            rendered,
+        )
+
+    def test_a_fact_without_a_span_is_not_quoted_at_all(self):
+        event_id = self._event(title="Fortinet breach")
+        article_id = self._article("a1", title="Acme confirms intrusion")
+        self._fact(event_id, "victim_org", "Acme", first_article_id=article_id)
+
+        rendered = dossier.render(dossier.load(self.con, event_id), "text")
+
+        self.assertIn(
+            "victim_org = Acme [a1 Acme confirms intrusion] (Fortinet breach)", rendered
+        )
+        self.assertNotIn("—", rendered.split("facts (1):")[1].split("\n")[1])
+
+    def test_the_event_title_never_stands_in_for_a_missing_span(self):
+        event_id = self._event(title="Fortinet breach")
+        self._fact(event_id, "victim_org", "Acme")
+
+        rendered = dossier.render(dossier.load(self.con, event_id), "text")
+
+        self.assertNotIn("— Fortinet breach", rendered)
+
+    def test_a_span_is_quoted_in_markdown_too(self):
+        event_id = self._event(title="Fortinet breach")
+        self._fact(
+            event_id, "victim_org", "Acme", evidence="Acme BV confirmed the breach"
+        )
+
+        rendered = dossier.render(dossier.load(self.con, event_id), "md")
+
+        self.assertIn('- victim_org = Acme — "Acme BV confirmed the breach"', rendered)
+
+    def test_facts_on_different_events_still_name_the_event_each_belongs_to(self):
+        actor = self._entity("actor", "APT29")
+        first = self._event(title="Fortinet breach")
+        second = self._event(title="Citrix breach")
+        self._rel(first, actor, "event_attributed_to")
+        self._rel(second, actor, "event_attributed_to")
+        self._fact(first, "victim_org", "Acme", evidence="Acme BV was breached")
+        self._fact(second, "victim_org", "Globex", evidence="Globex NV was breached")
+
+        rendered = dossier.render(dossier.load(self.con, actor), "text")
+
+        self.assertIn(
+            'victim_org = Acme — "Acme BV was breached" (Fortinet breach)', rendered
+        )
+        self.assertIn(
+            'victim_org = Globex — "Globex NV was breached" (Citrix breach)', rendered
+        )
 
     def test_an_untitled_article_is_cited_by_its_id_alone(self):
         event_id = self._event()

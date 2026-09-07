@@ -330,11 +330,23 @@ _SCHEMA_V2 = (
 
 
 def connect(path) -> sqlite3.Connection:
-    """Open the digest database with the pragmas the schema relies on."""
+    """Open the digest database with the pragmas the schema relies on.
+
+    A path that is not a database only says so when the first page is read, which
+    is the journal pragma. The handle is closed before that reaches the caller:
+    a connection nobody holds is one the interpreter finalises whenever it likes,
+    warning about it in the middle of unrelated work.
+    """
     con = sqlite3.connect(path)
-    con.row_factory = sqlite3.Row
-    con.execute("PRAGMA foreign_keys = ON")
-    con.execute("PRAGMA journal_mode = WAL")
+
+    try:
+        con.row_factory = sqlite3.Row
+        con.execute("PRAGMA foreign_keys = ON")
+        con.execute("PRAGMA journal_mode = WAL")
+    except Exception:
+        con.close()
+
+        raise
 
     return con
 
@@ -527,7 +539,7 @@ _ARTICLE_COLUMNS = (
 DEFAULT_PENDING_AGE = timedelta(days=2)
 
 _MAX_SQL_VARIABLES = 900
-_MAX_MERGE_DEPTH = 8
+MAX_MERGE_DEPTH = 8
 
 
 def _as_utc(moment: datetime) -> datetime:
@@ -751,10 +763,22 @@ def articles_for_extraction(
     Extraction is independent of emission: an article the reader was already sent
     still needs parsing, and one that never cleared relevance may still be the
     first report of an event.
-    """
-    rows = _windowed(con, f"{_ARTICLE_VIEW}, body", "extracted_at", now, max_age)
 
-    return [{**_article_view(row), "body": row["body"] or ""} for row in rows]
+    `body_fetched_at` rides along because a caller fetching bodies needs to know
+    which URLs were already tried: an empty body and an untried URL look alike.
+    """
+    rows = _windowed(
+        con, f"{_ARTICLE_VIEW}, body, body_fetched_at", "extracted_at", now, max_age
+    )
+
+    return [
+        {
+            **_article_view(row),
+            "body": row["body"] or "",
+            "body_fetched_at": row["body_fetched_at"],
+        }
+        for row in rows
+    ]
 
 
 def mark_extracted(con: sqlite3.Connection, article_id: str, now: datetime) -> None:
@@ -793,7 +817,7 @@ def canonical_entity_id(con: sqlite3.Connection, entity_id: int) -> int:
     visited = {entity_id}
     current = entity_id
 
-    for _ in range(_MAX_MERGE_DEPTH + 1):
+    for _ in range(MAX_MERGE_DEPTH + 1):
         row = con.execute(
             "SELECT merged_into FROM entities WHERE entity_id = ?", (current,)
         ).fetchone()
@@ -810,9 +834,7 @@ def canonical_entity_id(con: sqlite3.Connection, entity_id: int) -> int:
         visited.add(row[0])
         current = row[0]
 
-    raise MergeCycleError(
-        f"merge chain deeper than {_MAX_MERGE_DEPTH} from {entity_id}"
-    )
+    raise MergeCycleError(f"merge chain deeper than {MAX_MERGE_DEPTH} from {entity_id}")
 
 
 _MERGED_SET = """
@@ -824,6 +846,30 @@ WITH RECURSIVE absorbed(entity_id) AS (
 )
 SELECT entity_id FROM absorbed WHERE entity_id <> ? ORDER BY entity_id
 """
+
+
+_DEEPEST_ABSORBED = """
+WITH RECURSIVE below(entity_id, depth) AS (
+    SELECT ?, 0
+    UNION
+    SELECT e.entity_id, b.depth + 1 FROM entities e
+    JOIN below b ON e.merged_into = b.entity_id
+    WHERE b.depth < ?
+)
+SELECT entity_id, depth FROM below ORDER BY depth DESC, entity_id LIMIT 1
+"""
+
+
+def deepest_absorbed(con: sqlite3.Connection, entity_id: int) -> tuple[int, int]:
+    """The entity furthest below this one by `merged_into`, and how many hops away.
+
+    The entity itself, at zero hops, when nothing was merged into it. The walk
+    stops at `MAX_MERGE_DEPTH` because a caller only ever needs to know whether
+    there is still room under the cap this module refuses to read past.
+    """
+    row = con.execute(_DEEPEST_ABSORBED, (entity_id, MAX_MERGE_DEPTH)).fetchone()
+
+    return row[0], row[1]
 
 
 def merged_entity_ids(con: sqlite3.Connection, entity_id: int) -> list[int]:

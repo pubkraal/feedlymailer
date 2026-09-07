@@ -1,6 +1,6 @@
 # feed_digest → actionable threat intelligence
 
-Working plan for the `feat/threat-intelligence` branch. Status is current as of Phase 1
+Working plan for the `feat/threat-intelligence` branch. Status is current as of Phase 2
 landing complete.
 
 ---
@@ -91,14 +91,14 @@ These five commitments matter more than any individual table.
 | `store.py` | schema, migrations, article store, accessors | **done** |
 | `llm.py` | typed Claude wrapper, retry policy | **done** |
 | `fetcher.py` | polite body fetch (robots, rate limit, size cap) | **done** |
-| `extract.py` | per-article entity + fact extraction | Phase 2 |
-| `entities.py` | alias lookup, provisional→confirmed promotion, upserts | Phase 2 |
-| `resolve.py` | candidate generation + adjudication + decision log | Phase 2 |
-| `dossier.py` | dossier assembly, narrative regeneration, rendering | Phase 2 |
-| `events.py` | event CRUD, fact ledger, lifecycle, `reconcile_events()` | Phase 3 |
+| `extract.py` | per-article entity + fact extraction, evidence-verified | **done** |
+| `entities.py` | the deterministic ladder, aliases, promotion, `is_generic` | **done** |
+| `resolve.py` | candidate generation + adjudication + decision log | **done** |
+| `dossier.py` | assembly, narrative hash guard, rendering, `prompt_block` | **done** |
+| `events.py` | event CRUD, timeline, fact ledger **done**; lifecycle + `reconcile_events()` | Phase 3 |
 | `actions.py` | derivation, grounding checks, lifecycle | Phase 3 |
 | `stats.py` | `daily_metrics` upsert, `baseline()` wiring | Phase 3 |
-| `kb.py` | CLI, read-only. `articles --since` **done**; show / merge / split / alias / audit | Phase 2–3 |
+| `kb.py` | CLI: articles / show / list / audit / merge / split / alias | **done** |
 | `relevance.py` | the article-centric pipeline, on typed LLM I/O | **done** (deleted at Phase 4) |
 | `digest.py` | argparse + `main()` orchestration only | **done** — 128 statements |
 
@@ -243,14 +243,68 @@ breaches — the salience inflation named in §1. It is fixed in Phase 3, when `
 the prompt a grounded baseline block instead. Removing the instruction without giving the model
 something to reason from would only change which ungrounded adjective it reaches for.
 
-### Phase 2 — knowledge base and dossiers, invisible ⬜
+### Phase 2 — knowledge base and dossiers, invisible ✅ complete
 
-`extract.py`, `entities.py`, `resolve.py`, `dossier.py`, `kb.py show / merge / split / alias / audit`.
+`extract.py`, `entities.py`, `events.py`, `dossier.py`, `resolve.py`, the `kb.py` subcommands,
+and the digest wiring. 1559 tests, 100% coverage.
 
-The whole KB step is wrapped so failure logs and continues. `test_kb_failure_does_not_prevent_digest`
-is the contract that makes this safe to deploy.
+**Scope change from the original plan.** `events.py` was listed under Phase 3, but Phase 2's own
+criterion — `kb.py show event:<id>` rendering facts with citations — cannot be met without event
+creation and the fact ledger, so those moved forward. What stayed in Phase 3: the lifecycle state
+machine, dormancy and resurfacing, `reconcile_events()`.
 
-**Observable difference:** email still unchanged. `kb.py show actor:APT29` renders a real dossier.
+**Observable difference:** the email is byte-identical.
+`test_a_populated_knowledge_base_produces_the_same_email_as_an_empty_one` asserts exactly that —
+one run with two events, one with none, same HTML. `kb.py show cve:CVE-2026-1234` renders a real
+dossier with facts, evidence spans and citations.
+
+Pipeline order: ingest → fetch bodies → extract + resolve (wrapped) → emission gate → `_emit` →
+prune → finish. The KB step runs before the gate so a non-emitting run still builds knowledge.
+A KB failure logs, continues, and closes the run as `partial` rather than `ok` — the email still
+goes out (`test_kb_failure_does_not_prevent_digest`).
+
+Verified end to end on five hand-built articles: four reports of one CVE from four sources
+collapsed to **one** event with a five-entry timeline and a six-fact ledger, the unrelated story
+stayed separate, the syndicated wire copy was absorbed rather than dropped, and **no LLM
+adjudication was needed** — every placement was deterministic. The same five articles were five
+independent entries under the old digest.
+
+### Phase 2 — what the adversarial passes caught
+
+Forty-three defects across two rounds, all reproduced before being fixed. The ones worth
+remembering, because each is a shape that will recur:
+
+- **A merged event's timeline and ledger became invisible.** Readers redirected to the survivor
+  while the absorbed rows kept the old id — a merge destroyed the history it was meant to join.
+- **A CVE mentioned in passing was a full-strength identity key.** With the CVE time-gate bypass
+  and `_is_certain_match`, an aside auto-merged two unrelated events with no LLM call and no
+  reversible pointer. Identity now comes only from `subject` / `affected` / `attributed_actor` /
+  `victim` roles (`resolve.IDENTITY_ROLES`).
+- **Fixing the product split introduced a new wrong merge.** The unqualified-name rung adopted a
+  deliberately-split ambiguous placeholder onto the next vendor that named it, at confidence 1.0
+  so `kb.py audit` would never show it. A candidate that is the source of a `possible_alias_of`
+  edge is now never adopted. **A repair aimed at fragmentation is the most likely way to
+  introduce a merge bug** — treat the next one the same way.
+
+Three more were invisible to unit tests because every module was correct in isolation, and only
+surfaced by driving the whole pipeline and then the CLI by hand:
+
+- **`event_facts.evidence` was never written.** Spans were verified, then dropped, because
+  `novelty.Fact` has nowhere to carry them. The dossier printed the event title where the
+  quotation belongs — recording *that* something was believed but not *why*, which is most of
+  commitment 5. Fixed with `events.AssertedFact`, which rides alongside Gate 1's input;
+  `novelty.py` is untouched and no novelty comparison sees evidence.
+- **`dossier._linked_event_ids` returned only the survivor's own id for an event.** Every other
+  branch of `load` used the merged set. So `kb.py merge` — the tool built to merge events — lost
+  the absorbed event's timeline, facts, citations and actions from the survivor's dossier.
+- **The dossier contradicted itself.** The `vulnerabilities` subtype columns are a denormalised
+  cache nothing writes, so a CVE rendered `exploitation_status = unknown` directly above
+  `exploitation_status = exploited_in_wild`. The ledger now wins: a subtype column the facts also
+  answer is not shown. Enrichment in Phase 5 must therefore **assert facts, not write columns.**
+
+**The lesson worth carrying into Phase 3:** every one of the last three lived in the gap *between*
+two correct modules. Phase 3 should add end-to-end assertions alongside its unit tests from the
+start, and the deliverable should be exercised by hand before it is believed.
 
 ### Phase 3 — events, actions, shadow email ⬜
 

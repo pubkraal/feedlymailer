@@ -28,6 +28,31 @@ feeds:
       - https://go.dev/blog/feed.atom
       # - https://blog.rust-lang.org/feed.xml
 
+# ── Knowledge base (Phase 2) ──────────────────────────────────────────────────
+# Built on every run, before the emission gate, and never allowed to stop the
+# digest: a failure here is logged and the run is recorded as "partial".
+knowledge_base:
+  # Articles in this category are extracted whether or not they were relevant
+  # enough to email; every other category is extracted only once it passes
+  # relevance. Must match a name under feeds.categories.
+  security_category: "Security"
+
+  # Max LLM adjudications per run when an article's event is ambiguous.
+  adjudication_budget: 30
+
+  # Vendor names too generic to link two stories together.
+  generic_vendors:
+    - "Microsoft"
+    - "Google"
+
+  # Body fetching, for the articles about to be extracted. Each URL is fetched
+  # once, ever. robots.txt is always respected and cannot be configured off.
+  fetch:
+    min_host_interval_s: 2.0     # Politeness delay between requests to one host
+    timeout_s: 10.0              # Per-request timeout
+    max_bytes: 2000000           # Refuse a body larger than this
+    max_fetches_per_run: 80      # Hard cap on outbound requests per run
+
 mailgun:
   api_key: "key-..."             # or set MAILGUN_API_KEY
   domain: "mg.yourdomain.com"    # Your Mailgun sending domain

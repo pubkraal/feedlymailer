@@ -12,9 +12,11 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 import kb
+import naming
 import store
 
 NOW = datetime(2026, 9, 7, 12, 0, tzinfo=timezone.utc)
+ISO = NOW.isoformat()
 UTC_MIDNIGHT = datetime(2026, 9, 1, tzinfo=timezone.utc)
 
 
@@ -411,6 +413,19 @@ class TestMainSchemaGuard(_DBCase):
         self.assertIn("digest.py", err)
         self.assertEqual(self.user_version(), 0)
 
+    def test_the_schema_before_this_one_is_reported_by_its_version(self):
+        self.con.execute(f"PRAGMA user_version = {store.SCHEMA_VERSION - 1}")
+        self.con.commit()
+
+        code, out, err = self.run_cli(
+            ["articles", "--since", "2026-09-01", "--db", self.db_path]
+        )
+
+        self.assertEqual(code, 2)
+        self.assertEqual(out, "")
+        self.assertIn(f"schema v{store.SCHEMA_VERSION - 1}", err)
+        self.assertIn("digest.py", err)
+
     def test_a_migrated_database_passes_the_guard(self):
         self.migrate()
 
@@ -474,7 +489,7 @@ class TestMainParser(unittest.TestCase):
     def test_an_unknown_subcommand_is_rejected(self):
         with contextlib.redirect_stderr(io.StringIO()):
             with self.assertRaises(SystemExit) as caught:
-                kb.main(["merge", "1", "2"])
+                kb.main(["reticulate", "1", "2"])
 
         self.assertNotEqual(caught.exception.code, 0)
 
@@ -488,6 +503,1235 @@ class TestMainParser(unittest.TestCase):
     def test_the_default_database_is_the_repo_state_db(self):
         self.assertEqual(kb.DB_PATH.name, "state.db")
         self.assertEqual(kb.DB_PATH.parent, Path(kb.__file__).parent)
+
+
+class _KBCase(unittest.TestCase):
+    """A migrated database on disk, seeded directly, driven through `kb.main`.
+
+    The seeding connection is a plain `sqlite3.connect`, never `store.connect`:
+    that leaves the file in its default journal mode, so a read command that
+    wrongly opened a writable handle would flip it to WAL and be caught by the
+    byte-identical checks below.
+    """
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.dir = tmp.name
+        self.db_path = os.path.join(self.dir, "state.db")
+        self.con = sqlite3.connect(self.db_path)
+        self.con.row_factory = sqlite3.Row
+        self.addCleanup(self.con.close)
+        store.migrate(self.con)
+
+    def run_kb(self, argv):
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            code = kb.main([*argv, "--db", self.db_path])
+
+        return code, out.getvalue(), err.getvalue()
+
+    def insert(self, table, fields):
+        # The column names are this fixture's own literals, never data under test.
+        columns = ", ".join(fields)
+        placeholders = ", ".join("?" * len(fields))
+        cur = self.con.execute(
+            f"INSERT INTO {table} ({columns}) VALUES ({placeholders})",  # nosec B608
+            list(fields.values()),
+        )
+        self.con.commit()
+
+        return cur.lastrowid
+
+    def entity(self, entity_type="actor", name="APT29", **columns):
+        fields = {
+            "entity_type": entity_type,
+            "canonical_name": name,
+            "name_norm": None if entity_type == "event" else naming.name_norm(name),
+            "first_seen_at": ISO,
+            "last_seen_at": ISO,
+        }
+        fields.update(columns)
+
+        return self.insert("entities", fields)
+
+    def event(self, title="FortiOS SSL-VPN flaw", **columns):
+        event_id = self.entity("event", title)
+        fields = {
+            "event_id": event_id,
+            "title": title,
+            "kind": "vulnerability",
+            "state": "developing",
+            "created_at": ISO,
+            "first_activity_at": ISO,
+            "last_activity_at": ISO,
+        }
+        fields.update(columns)
+        self.insert("events", fields)
+
+        return event_id
+
+    def article(self, article_id="a1", title="Fortinet patches SSL-VPN flaw"):
+        store.upsert_article(
+            self.con,
+            {
+                "id": article_id,
+                "url": f"https://example.com/{article_id}",
+                "title": title,
+                "source": "BleepingComputer",
+                "category": "Security",
+                "published_at": "2026-09-06T09:00:00+00:00",
+            },
+            None,
+            NOW,
+        )
+
+        return article_id
+
+    def alias(self, entity_id, alias, status="provisional", provenance="manual"):
+        return self.insert(
+            "entity_aliases",
+            {
+                "entity_id": entity_id,
+                "alias": alias,
+                "alias_norm": naming.name_norm(alias),
+                "provenance": provenance,
+                "status": status,
+                "created_at": ISO,
+            },
+        )
+
+    def entity_rows(self):
+        return [
+            tuple(row)
+            for row in self.con.execute("SELECT * FROM entities ORDER BY entity_id")
+        ]
+
+    def column(self, entity_id, name):
+        return self.con.execute(
+            f"SELECT {name} FROM entities WHERE entity_id = ?",  # nosec B608
+            (entity_id,),
+        ).fetchone()[0]
+
+    def decision_rows(self):
+        return [
+            dict(row)
+            for row in self.con.execute(
+                "SELECT * FROM decision_log ORDER BY decision_id"
+            )
+        ]
+
+
+class TestShow(_KBCase):
+    def test_an_actor_ref_renders_that_actors_dossier(self):
+        self.entity(name="APT29", status="confirmed")
+
+        code, out, err = self.run_kb(["show", "actor:APT29"])
+
+        self.assertEqual(code, 0)
+        self.assertEqual(err, "")
+        self.assertIn("APT29 — actor", out)
+        self.assertIn("citations (0):", out)
+
+    def test_a_cve_ref_reaches_the_vulnerability(self):
+        entity_id = self.entity("vulnerability", "CVE-2026-1234")
+        self.insert(
+            "vulnerabilities", {"entity_id": entity_id, "cve_id": "CVE-2026-1234"}
+        )
+
+        code, out, _ = self.run_kb(["show", "cve:CVE-2026-1234"])
+
+        self.assertEqual(code, 0)
+        self.assertIn("CVE-2026-1234 — vulnerability", out)
+
+    def test_an_event_ref_renders_by_id(self):
+        event_id = self.event(title="Hospital ransomware")
+
+        code, out, _ = self.run_kb(["show", f"event:{event_id}"])
+
+        self.assertEqual(code, 0)
+        self.assertIn("Hospital ransomware — event", out)
+
+    def test_an_alias_reaches_the_entity_it_names(self):
+        entity_id = self.entity(name="APT29")
+        self.alias(entity_id, "Cozy Bear", status="confirmed")
+
+        code, out, _ = self.run_kb(["show", "actor:Cozy Bear"])
+
+        self.assertEqual(code, 0)
+        self.assertIn("APT29 — actor", out)
+
+    def test_json_format_round_trips(self):
+        entity_id = self.entity(name="APT29")
+
+        code, out, _ = self.run_kb(["show", "actor:APT29", "--format", "json"])
+
+        self.assertEqual(code, 0)
+        self.assertEqual(json.loads(out)["entity_id"], entity_id)
+
+    def test_markdown_format_leads_with_a_heading(self):
+        self.entity(name="APT29")
+
+        code, out, _ = self.run_kb(["show", "actor:APT29", "--format", "md"])
+
+        self.assertEqual(code, 0)
+        self.assertIn("# APT29", out)
+
+    def test_a_merged_entity_shows_the_survivor(self):
+        survivor = self.entity(name="APT29")
+        absorbed = self.entity(name="Dukes")
+        self.con.execute(
+            "UPDATE entities SET merged_into = ?, status = 'merged' WHERE entity_id = ?",
+            (survivor, absorbed),
+        )
+        self.con.commit()
+
+        code, out, _ = self.run_kb(["show", "actor:Dukes"])
+
+        self.assertEqual(code, 0)
+        self.assertIn(f"APT29 — actor #{survivor}", out)
+
+    def test_an_unknown_ref_is_reported_on_stderr(self):
+        code, out, err = self.run_kb(["show", "actor:APT29"])
+
+        self.assertEqual(code, 2)
+        self.assertEqual(out, "")
+        self.assertIn("actor:APT29", err)
+
+    def test_a_malformed_ref_names_what_was_expected(self):
+        code, out, err = self.run_kb(["show", "wizard:merlin"])
+
+        self.assertEqual(code, 2)
+        self.assertEqual(out, "")
+        self.assertIn("wizard:merlin", err)
+        self.assertIn("actor:<value>", err)
+
+    def test_an_ambiguous_ref_names_both_candidates(self):
+        first = self.entity(name="APT29")
+        second = self.entity(name="Turla")
+        self.alias(first, "The Bears", status="confirmed")
+        self.alias(second, "The Bears", status="confirmed")
+
+        code, out, err = self.run_kb(["show", "actor:The Bears"])
+
+        self.assertEqual(code, 2)
+        self.assertEqual(out, "")
+        self.assertIn("APT29", err)
+        self.assertIn("Turla", err)
+
+
+class TestList(_KBCase):
+    def test_entities_are_listed_newest_activity_first(self):
+        self.entity(name="Older", last_seen_at="2026-09-01T00:00:00+00:00")
+        self.entity(name="Newest", last_seen_at="2026-09-06T00:00:00+00:00")
+        self.entity(name="Middle", last_seen_at="2026-09-03T00:00:00+00:00")
+
+        code, out, err = self.run_kb(["list", "actor"])
+
+        self.assertEqual(code, 0)
+        self.assertEqual(err, "")
+        self.assertLess(out.index("Newest"), out.index("Middle"))
+        self.assertLess(out.index("Middle"), out.index("Older"))
+
+    def test_each_row_carries_its_counts_and_status(self):
+        self.entity(name="APT29", status="confirmed", mention_count=7, source_count=3)
+
+        code, out, _ = self.run_kb(["list", "actor"])
+
+        self.assertEqual(code, 0)
+        self.assertIn("APT29", out)
+        self.assertIn("confirmed", out)
+        self.assertIn("7", out)
+        self.assertIn("3", out)
+        self.assertIn("1 actor entities", out)
+
+    def test_only_the_asked_for_type_is_listed(self):
+        self.entity(name="APT29")
+        self.entity("vendor", "Fortinet")
+
+        code, out, _ = self.run_kb(["list", "vendor"])
+
+        self.assertEqual(code, 0)
+        self.assertIn("Fortinet", out)
+        self.assertNotIn("APT29", out)
+
+    def test_status_filters_the_listing(self):
+        self.entity(name="Confirmed one", status="confirmed")
+        self.entity(name="Provisional one", status="provisional")
+
+        code, out, _ = self.run_kb(["list", "actor", "--status", "confirmed"])
+
+        self.assertEqual(code, 0)
+        self.assertIn("Confirmed one", out)
+        self.assertNotIn("Provisional one", out)
+
+    def test_the_limit_takes_the_most_recent_and_says_how_many_were_held_back(self):
+        self.entity(name="Older", last_seen_at="2026-09-01T00:00:00+00:00")
+        self.entity(name="Newest", last_seen_at="2026-09-06T00:00:00+00:00")
+
+        code, out, _ = self.run_kb(["list", "actor", "--limit", "1"])
+
+        self.assertEqual(code, 0)
+        self.assertIn("Newest", out)
+        self.assertNotIn("Older", out)
+        self.assertIn("1 of 2 actor entities", out)
+
+    def test_a_merged_entity_names_its_survivor(self):
+        survivor = self.entity(name="APT29")
+        absorbed = self.entity(name="Dukes")
+        self.con.execute(
+            "UPDATE entities SET merged_into = ?, status = 'merged' WHERE entity_id = ?",
+            (survivor, absorbed),
+        )
+        self.con.commit()
+
+        code, out, _ = self.run_kb(["list", "actor"])
+
+        self.assertEqual(code, 0)
+        self.assertIn(f"merged into #{survivor}", out)
+
+    def test_entities_with_the_same_activity_are_tied_by_id_not_by_mentions(self):
+        first = self.entity(
+            name="Alpha", last_seen_at="2026-09-06T00:00:00+00:00", mention_count=1
+        )
+        second = self.entity(
+            name="Beta", last_seen_at="2026-09-06T00:00:00+00:00", mention_count=9
+        )
+
+        code, out, _ = self.run_kb(["list", "actor"])
+
+        self.assertEqual(code, 0)
+        self.assertLess(out.index(f"#{first}"), out.index(f"#{second}"))
+
+    def test_a_generic_entity_is_marked_as_one(self):
+        self.entity(name="Ransomware", is_generic=1)
+
+        code, out, _ = self.run_kb(["list", "actor"])
+
+        self.assertEqual(code, 0)
+        self.assertIn("generic", out)
+
+    def test_json_format_round_trips(self):
+        entity_id = self.entity(name="APT29", mention_count=4)
+
+        code, out, _ = self.run_kb(["list", "actor", "--format", "json"])
+
+        self.assertEqual(code, 0)
+        self.assertEqual(
+            json.loads(out),
+            [
+                {
+                    "entity_id": entity_id,
+                    "canonical_name": "APT29",
+                    "entity_type": "actor",
+                    "status": "provisional",
+                    "mention_count": 4,
+                    "source_count": 0,
+                    "is_generic": 0,
+                    "merged_into": None,
+                    "first_seen_at": ISO,
+                    "last_seen_at": ISO,
+                }
+            ],
+        )
+
+    def test_an_empty_knowledge_base_lists_nothing_and_succeeds(self):
+        code, out, err = self.run_kb(["list", "vulnerability"])
+
+        self.assertEqual(code, 0)
+        self.assertEqual(err, "")
+        self.assertIn("0 vulnerability entities", out)
+
+
+class TestAudit(_KBCase):
+    """The command PLAN.md §11 says is the only thing that catches a wrong merge."""
+
+    def decision(self, **fields):
+        defaults = {
+            "run_id": None,
+            "now": datetime.now(timezone.utc),
+            "scope": "entity",
+            "decision": "match",
+            "method": "llm_adjudicated",
+            "confidence": 0.93,
+        }
+        defaults.update(fields)
+
+        return store.log_decision(self.con, **defaults)
+
+    def test_a_confident_decision_is_left_out_by_default(self):
+        self.decision(mention_text="unsure mention", confidence=0.93)
+        self.decision(mention_text="certain mention", confidence=0.99)
+
+        code, out, err = self.run_kb(["audit"])
+
+        self.assertEqual(code, 0)
+        self.assertEqual(err, "")
+        self.assertIn("unsure mention", out)
+        self.assertNotIn("certain mention", out)
+
+    def test_the_confidence_bound_can_be_raised(self):
+        self.decision(mention_text="certain mention", confidence=0.99)
+
+        code, out, _ = self.run_kb(["audit", "--max-confidence", "1.0"])
+
+        self.assertEqual(code, 0)
+        self.assertIn("certain mention", out)
+
+    def test_every_decision_including_unscored_manual_ones_is_reachable(self):
+        self.decision(mention_text="manual correction", confidence=None, actor="manual")
+
+        bounded, out, _ = self.run_kb(["audit"])
+        code, everything, _ = self.run_kb(["audit", "--max-confidence", "all"])
+
+        self.assertEqual((bounded, code), (0, 0))
+        self.assertNotIn("manual correction", out)
+        self.assertIn("manual correction", everything)
+        self.assertIn("manual", everything)
+
+    def test_the_bounded_audit_says_the_unscored_decisions_are_not_in_it(self):
+        self.decision(mention_text="manual correction", confidence=None, actor="manual")
+
+        code, out, err = self.run_kb(["audit"])
+
+        self.assertEqual((code, err), (0, ""))
+        self.assertIn("0 decisions", out)
+        self.assertIn("--max-confidence all", out)
+
+    def test_the_unbounded_audit_needs_no_such_note(self):
+        self.decision(mention_text="manual correction", confidence=None, actor="manual")
+
+        code, out, _ = self.run_kb(["audit", "--max-confidence", "all"])
+
+        self.assertEqual(code, 0)
+        self.assertIn("manual correction", out)
+        self.assertNotIn("--max-confidence all", out)
+
+    def test_the_note_rides_along_with_the_decisions_that_did_pass(self):
+        self.decision(mention_text="unsure mention", confidence=0.80)
+
+        code, out, _ = self.run_kb(["audit"])
+
+        self.assertEqual(code, 0)
+        self.assertIn("1 decisions", out)
+        self.assertIn("--max-confidence all", out)
+
+    def test_a_row_carries_everything_needed_to_judge_it(self):
+        entity_id = self.entity("product", "Fortinet FortiOS")
+        other_id = self.entity("product", "FortiOS Cloud")
+        self.article("a1", title="Fortinet patches SSL-VPN flaw")
+        self.decision(
+            article_id="a1",
+            mention_text="FortiOS",
+            entity_type="product",
+            chosen_id=entity_id,
+            candidates=[
+                {"entity_id": entity_id, "method": "fts"},
+                {"entity_id": other_id, "method": "fts"},
+            ],
+            confidence=0.93,
+            reasoning="Both name the same SSL-VPN appliance operating system.",
+        )
+
+        code, out, _ = self.run_kb(["audit"])
+
+        self.assertEqual(code, 0)
+        self.assertIn("a1", out)
+        self.assertIn("Fortinet patches SSL-VPN flaw", out)
+        self.assertIn("FortiOS", out)
+        self.assertIn(f"Fortinet FortiOS (#{entity_id})", out)
+        self.assertIn(f"FortiOS Cloud (#{other_id})", out)
+        self.assertIn("llm_adjudicated", out)
+        self.assertIn("0.93", out)
+        self.assertIn("Both name the same SSL-VPN appliance", out)
+
+    def test_a_verified_span_is_printed_as_a_quotation(self):
+        self.decision(evidence="Fortinet has released FortiOS 7.4.7")
+
+        code, out, _ = self.run_kb(["audit"])
+
+        self.assertEqual(code, 0)
+        self.assertIn('"Fortinet has released FortiOS 7.4.7"', out)
+
+    def test_a_created_entity_is_named_too(self):
+        entity_id = self.entity("actor", "Scattered Spider")
+        self.decision(decision="new", method="created", created_id=entity_id)
+
+        code, out, _ = self.run_kb(["audit"])
+
+        self.assertEqual(code, 0)
+        self.assertIn(f"Scattered Spider (#{entity_id})", out)
+        self.assertNotIn("matched", out)
+        self.assertNotIn("mention", out)
+
+    def test_a_decision_with_no_article_shows_no_article_line(self):
+        self.decision(mention_text="a bare mention")
+
+        code, out, _ = self.run_kb(["audit"])
+
+        self.assertEqual(code, 0)
+        self.assertIn("a bare mention", out)
+        self.assertNotIn("article", out)
+
+    def test_a_decision_citing_a_row_the_database_no_longer_holds_still_renders(self):
+        self.insert(
+            "decision_log",
+            {
+                "created_at": datetime.now(timezone.utc).isoformat(),
+                "actor": "system",
+                "scope": "entity",
+                "article_id": "vanished-article",
+                "chosen_id": 999,
+                "decision": "match",
+                "method": "llm_adjudicated",
+                "confidence": 0.9,
+            },
+        )
+
+        code, out, err = self.run_kb(["audit"])
+
+        self.assertEqual((code, err), (0, ""))
+        self.assertIn("vanished-article", out)
+        self.assertIn("#999", out)
+        self.assertNotIn("None", out)
+
+    def test_older_decisions_fall_outside_the_default_window(self):
+        old = datetime.now(timezone.utc) - timedelta(days=10)
+        self.decision(mention_text="ancient mention", now=old)
+
+        code, out, _ = self.run_kb(["audit"])
+        wider, widened, _ = self.run_kb(["audit", "--days", "30"])
+
+        self.assertEqual((code, wider), (0, 0))
+        self.assertNotIn("ancient mention", out)
+        self.assertIn("ancient mention", widened)
+
+    def test_scope_filters_the_listing(self):
+        self.decision(scope="entity", mention_text="an entity call")
+        self.decision(scope="alias", mention_text="an alias call")
+
+        code, out, _ = self.run_kb(["audit", "--scope", "alias"])
+
+        self.assertEqual(code, 0)
+        self.assertIn("an alias call", out)
+        self.assertNotIn("an entity call", out)
+
+    def test_newest_first(self):
+        now = datetime.now(timezone.utc)
+        self.decision(mention_text="older call", now=now - timedelta(hours=2))
+        self.decision(mention_text="newer call", now=now)
+
+        code, out, _ = self.run_kb(["audit"])
+
+        self.assertEqual(code, 0)
+        self.assertLess(out.index("newer call"), out.index("older call"))
+
+    def test_the_summary_counts_rows_by_decision(self):
+        self.decision(decision="match")
+        self.decision(decision="match")
+        self.decision(decision="uncertain_split")
+
+        code, out, _ = self.run_kb(["audit"])
+
+        self.assertEqual(code, 0)
+        self.assertIn("3 decisions", out)
+        self.assertIn("2 match", out)
+        self.assertIn("1 uncertain_split", out)
+
+    def test_the_limit_caps_the_rows_read(self):
+        for index in range(3):
+            self.decision(mention_text=f"mention {index}")
+
+        code, out, _ = self.run_kb(["audit", "--limit", "1"])
+
+        self.assertEqual(code, 0)
+        self.assertIn("1 decisions", out)
+
+    def test_json_format_round_trips_with_the_names_resolved(self):
+        entity_id = self.entity("product", "Fortinet FortiOS")
+        self.article("a1", title="Fortinet patches SSL-VPN flaw")
+        self.decision(article_id="a1", chosen_id=entity_id, mention_text="FortiOS")
+
+        code, out, _ = self.run_kb(["audit", "--format", "json"])
+
+        self.assertEqual(code, 0)
+        (row,) = json.loads(out)
+        self.assertEqual(row["chosen_name"], "Fortinet FortiOS")
+        self.assertEqual(row["article_title"], "Fortinet patches SSL-VPN flaw")
+        self.assertEqual(row["mention_text"], "FortiOS")
+
+    def test_an_empty_knowledge_base_audits_to_nothing(self):
+        code, out, err = self.run_kb(["audit"])
+
+        self.assertEqual(code, 0)
+        self.assertEqual(err, "")
+        self.assertIn("0 decisions", out)
+
+    def test_a_confidence_bound_that_is_not_a_number_is_rejected(self):
+        with contextlib.redirect_stderr(io.StringIO()) as err:
+            with self.assertRaises(SystemExit) as caught:
+                kb.main(["audit", "--max-confidence", "high", "--db", self.db_path])
+
+        self.assertNotEqual(caught.exception.code, 0)
+        self.assertIn("high", err.getvalue())
+
+
+class TestMerge(_KBCase):
+    """A merge is a soft pointer: nothing is deleted and nothing is rewritten."""
+
+    def two_actors(self):
+        survivor = self.entity(name="APT29", status="confirmed")
+        absorbed = self.entity(name="The Dukes", status="confirmed")
+
+        return survivor, absorbed
+
+    def test_a_merge_points_the_loser_at_the_survivor(self):
+        survivor, absorbed = self.two_actors()
+
+        code, out, err = self.run_kb(["merge", "actor:The Dukes", "actor:APT29"])
+
+        self.assertEqual(code, 0)
+        self.assertEqual(err, "")
+        self.assertEqual(self.column(absorbed, "merged_into"), survivor)
+        self.assertEqual(self.column(absorbed, "status"), "merged")
+        self.assertIsNotNone(self.column(absorbed, "merged_at"))
+        self.assertIn("The Dukes", out)
+        self.assertIn(f"APT29 (#{survivor})", out)
+
+    def test_the_survivor_is_left_alone(self):
+        survivor, _ = self.two_actors()
+
+        self.run_kb(["merge", "actor:The Dukes", "actor:APT29"])
+
+        self.assertIsNone(self.column(survivor, "merged_into"))
+        self.assertEqual(self.column(survivor, "status"), "confirmed")
+
+    def test_nothing_the_absorbed_entity_owns_is_moved_or_deleted(self):
+        survivor, absorbed = self.two_actors()
+        self.alias(absorbed, "Cozy Bear")
+        event_id = self.event()
+        self.insert(
+            "relationships",
+            {
+                "src_id": event_id,
+                "dst_id": absorbed,
+                "rel_type": "event_attributed_to",
+                "first_seen_at": ISO,
+                "last_seen_at": ISO,
+            },
+        )
+
+        code, _, _ = self.run_kb(["merge", "actor:The Dukes", "actor:APT29"])
+
+        self.assertEqual(code, 0)
+        self.assertEqual(
+            self.con.execute(
+                "SELECT entity_id FROM entity_aliases WHERE alias = 'Cozy Bear'"
+            ).fetchone()[0],
+            absorbed,
+        )
+        self.assertEqual(
+            self.con.execute("SELECT dst_id FROM relationships").fetchone()[0],
+            absorbed,
+        )
+        self.assertEqual(
+            self.con.execute("SELECT COUNT(*) FROM entities").fetchone()[0], 3
+        )
+
+    def test_a_merge_is_recorded_as_a_manual_decision(self):
+        survivor, absorbed = self.two_actors()
+
+        self.run_kb(["merge", "actor:The Dukes", "actor:APT29"])
+
+        (row,) = self.decision_rows()
+        self.assertEqual(row["actor"], "manual")
+        self.assertEqual(row["scope"], "entity")
+        self.assertEqual(row["decision"], "merge")
+        self.assertEqual(row["chosen_id"], survivor)
+        self.assertEqual(row["entity_type"], "actor")
+        self.assertIn("The Dukes", row["mention_text"])
+        self.assertEqual(
+            [candidate["entity_id"] for candidate in json.loads(row["candidates"])],
+            [absorbed],
+        )
+
+    def test_merging_events_is_recorded_under_the_event_merge_scope(self):
+        survivor = self.event(title="FortiOS flaw")
+        absorbed = self.event(title="Fortinet advisory")
+
+        code, _, err = self.run_kb(["merge", f"event:{absorbed}", f"event:{survivor}"])
+
+        self.assertEqual((code, err), (0, ""))
+        self.assertEqual(self.column(absorbed, "merged_into"), survivor)
+        self.assertEqual(self.decision_rows()[0]["scope"], "event_merge")
+
+    def test_a_reason_reaches_the_audit_trail(self):
+        self.two_actors()
+
+        self.run_kb(
+            [
+                "merge",
+                "actor:The Dukes",
+                "actor:APT29",
+                "--reason",
+                "Mandiant names them the same crew",
+            ]
+        )
+
+        self.assertIn("Mandiant names them", self.decision_rows()[0]["reasoning"])
+
+    def test_merging_an_entity_into_itself_is_refused(self):
+        entity_id = self.entity(name="APT29")
+
+        code, out, err = self.run_kb(["merge", "actor:APT29", "actor:APT29"])
+
+        self.assertEqual(code, 2)
+        self.assertEqual(out, "")
+        self.assertIn("APT29", err)
+        self.assertIsNone(self.column(entity_id, "merged_into"))
+        self.assertEqual(self.decision_rows(), [])
+
+    def test_merging_across_types_is_refused(self):
+        self.entity(name="APT29")
+        vendor = self.entity("vendor", "Fortinet")
+
+        code, out, err = self.run_kb(["merge", "actor:APT29", "vendor:Fortinet"])
+
+        self.assertEqual(code, 2)
+        self.assertEqual(out, "")
+        self.assertIn("actor", err)
+        self.assertIn("vendor", err)
+        self.assertIsNone(self.column(vendor, "merged_into"))
+
+    def test_merging_into_an_entity_that_was_merged_away_lands_on_its_survivor(self):
+        survivor, absorbed = self.two_actors()
+        latecomer = self.entity(name="Nobelium")
+        self.run_kb(["merge", "actor:The Dukes", "actor:APT29"])
+
+        code, out, _ = self.run_kb(["merge", "actor:Nobelium", "actor:The Dukes"])
+
+        self.assertEqual(code, 0)
+        self.assertEqual(self.column(latecomer, "merged_into"), survivor)
+        self.assertIn("The Dukes", out)
+        self.assertIn(f"APT29 (#{survivor})", out)
+        self.assertIn("merged", out)
+
+    def test_a_merge_loop_is_reported_rather_than_followed(self):
+        first = self.entity(name="Loop head")
+        second = self.entity(name="Loop tail")
+        self.con.execute(
+            "UPDATE entities SET merged_into = ? WHERE entity_id = ?", (second, first)
+        )
+        self.con.execute(
+            "UPDATE entities SET merged_into = ? WHERE entity_id = ?", (first, second)
+        )
+        self.con.commit()
+        self.entity(name="Innocent")
+
+        code, out, err = self.run_kb(["merge", "actor:Innocent", "actor:Loop head"])
+
+        self.assertEqual(code, 2)
+        self.assertEqual(out, "")
+        self.assertIn(f"Loop head (#{first})", err)
+        self.assertIn(f"Loop tail (#{second})", err)
+
+    def test_an_entity_pointing_into_a_loop_is_not_itself_named_as_part_of_it(self):
+        head = self.entity(name="Loop head")
+        tail = self.entity(name="Loop tail")
+        approach = self.entity(name="Bystander")
+        for loser, winner in ((head, tail), (tail, head), (approach, head)):
+            self.con.execute(
+                "UPDATE entities SET merged_into = ? WHERE entity_id = ?",
+                (winner, loser),
+            )
+        self.con.commit()
+        self.entity(name="Innocent")
+
+        code, _, err = self.run_kb(["merge", "actor:Innocent", "actor:Loop head"])
+
+        self.assertEqual(code, 2)
+        self.assertIn("Loop head", err)
+        self.assertNotIn("Bystander", err)
+
+    def test_a_merge_chain_too_deep_to_follow_is_reported_without_a_loop(self):
+        chain = [self.entity(name=f"Link {index}") for index in range(12)]
+        for loser, winner in zip(chain, chain[1:]):
+            self.con.execute(
+                "UPDATE entities SET merged_into = ? WHERE entity_id = ?",
+                (winner, loser),
+            )
+        self.con.commit()
+        self.entity(name="Innocent")
+
+        code, out, err = self.run_kb(["merge", "actor:Innocent", "actor:Link 0"])
+
+        self.assertEqual(code, 2)
+        self.assertEqual(out, "")
+        self.assertIn("chain", err)
+        self.assertNotIn("in the loop", err)
+
+    def _chain(self, length):
+        """Seed `length` actors and merge each into the next but the last two."""
+        actors = [self.entity(name=f"Actor{index}") for index in range(length)]
+
+        for index in range(length - 2):
+            code, _, err = self.run_kb(
+                ["merge", f"actor:Actor{index}", f"actor:Actor{index + 1}"]
+            )
+            self.assertEqual((index, code, err), (index, 0, ""))
+
+        return actors
+
+    def test_a_merge_that_would_strand_the_tail_of_its_chain_is_refused(self):
+        actors = self._chain(10)
+
+        code, out, err = self.run_kb(["merge", "actor:Actor8", "actor:Actor9"])
+
+        self.assertEqual(code, 2)
+        self.assertEqual(out, "")
+        self.assertIn("Actor0", err)
+        self.assertIsNone(self.column(actors[8], "merged_into"))
+
+    def test_the_tail_of_a_chain_is_still_readable_after_the_refusal(self):
+        self._chain(10)
+
+        self.run_kb(["merge", "actor:Actor8", "actor:Actor9"])
+
+        code, out, err = self.run_kb(["show", "actor:Actor0"])
+
+        self.assertEqual((code, err), (0, ""))
+        self.assertIn("Actor8", out)
+
+    def test_the_deepest_merge_the_readers_can_follow_is_still_allowed(self):
+        self._chain(9)
+
+        code, _, err = self.run_kb(["merge", "actor:Actor7", "actor:Actor8"])
+
+        self.assertEqual((code, err), (0, ""))
+        self.assertEqual(self.run_kb(["show", "actor:Actor0"])[0], 0)
+
+    def test_an_unknown_ref_is_refused_before_anything_is_written(self):
+        self.entity(name="APT29")
+
+        code, _, err = self.run_kb(["merge", "actor:Ghost", "actor:APT29"])
+
+        self.assertEqual(code, 2)
+        self.assertIn("actor:Ghost", err)
+        self.assertEqual(self.decision_rows(), [])
+
+
+class TestSplit(_KBCase):
+    def test_a_merge_then_a_split_leaves_the_entity_graph_as_it_was(self):
+        self.entity(name="APT29", status="confirmed")
+        self.entity(name="The Dukes", status="confirmed")
+        before = self.entity_rows()
+
+        self.run_kb(["merge", "actor:The Dukes", "actor:APT29"])
+        merged = self.entity_rows()
+        code, out, err = self.run_kb(["split", "actor:The Dukes"])
+
+        self.assertEqual((code, err), (0, ""))
+        self.assertNotEqual(merged, before)
+        self.assertEqual(self.entity_rows(), before)
+        self.assertIn("The Dukes", out)
+
+    def test_a_split_restores_a_provisional_status_too(self):
+        self.entity(name="APT29")
+        absorbed = self.entity(name="The Dukes", status="provisional")
+        self.run_kb(["merge", "actor:The Dukes", "actor:APT29"])
+
+        self.run_kb(["split", "actor:The Dukes"])
+
+        self.assertEqual(self.column(absorbed, "status"), "provisional")
+        self.assertIsNone(self.column(absorbed, "merged_at"))
+
+    def test_a_split_restores_the_status_of_the_entity_it_frees(self):
+        self.entity(name="Target Group")
+        sandworm = self.entity(name="Sandworm", status="rejected")
+        apt29 = self.entity(name="APT29", status="confirmed")
+        self.run_kb(["merge", "actor:Sandworm", "actor:Target Group"])
+        self.run_kb(["merge", "actor:APT29", "actor:Target Group"])
+
+        code, _, err = self.run_kb(["split", "actor:Sandworm"])
+
+        self.assertEqual((code, err), (0, ""))
+        self.assertEqual(self.column(sandworm, "status"), "rejected")
+        self.assertEqual(self.column(apt29, "status"), "merged")
+
+    def test_a_second_split_restores_the_status_the_second_merge_replaced(self):
+        self.entity(name="APT29")
+        absorbed = self.entity(name="The Dukes", status="provisional")
+        self.run_kb(["merge", "actor:The Dukes", "actor:APT29"])
+        self.run_kb(["split", "actor:The Dukes"])
+        self.con.execute(
+            "UPDATE entities SET status = 'confirmed' WHERE entity_id = ?",
+            (absorbed,),
+        )
+        self.con.commit()
+        self.run_kb(["merge", "actor:The Dukes", "actor:APT29"])
+
+        code, _, err = self.run_kb(["split", "actor:The Dukes"])
+
+        self.assertEqual((code, err), (0, ""))
+        self.assertEqual(self.column(absorbed, "status"), "confirmed")
+
+    def test_a_split_is_recorded_as_a_manual_decision(self):
+        self.entity(name="APT29")
+        absorbed = self.entity(name="The Dukes")
+        self.run_kb(["merge", "actor:The Dukes", "actor:APT29"])
+
+        self.run_kb(["split", "actor:The Dukes"])
+
+        row = self.decision_rows()[-1]
+        self.assertEqual(row["actor"], "manual")
+        self.assertEqual(row["decision"], "reject")
+        self.assertEqual(row["chosen_id"], absorbed)
+        self.assertEqual(row["scope"], "entity")
+
+    def test_an_event_split_is_recorded_under_the_event_merge_scope(self):
+        survivor = self.event(title="FortiOS flaw")
+        absorbed = self.event(title="Fortinet advisory")
+        self.run_kb(["merge", f"event:{absorbed}", f"event:{survivor}"])
+
+        code, _, err = self.run_kb(["split", f"event:{absorbed}"])
+
+        self.assertEqual((code, err), (0, ""))
+        self.assertIsNone(self.column(absorbed, "merged_into"))
+        self.assertEqual(self.decision_rows()[-1]["scope"], "event_merge")
+
+    def test_splitting_an_entity_that_is_not_merged_is_refused(self):
+        self.entity(name="APT29")
+
+        code, out, err = self.run_kb(["split", "actor:APT29"])
+
+        self.assertEqual(code, 2)
+        self.assertEqual(out, "")
+        self.assertIn("APT29", err)
+        self.assertEqual(self.decision_rows(), [])
+
+    def test_a_split_that_cannot_tell_which_entity_is_meant_is_refused(self):
+        survivor = self.entity(name="APT29")
+        first = self.entity(name="The Dukes")
+        second = self.entity(name="Nobelium")
+        for absorbed in (first, second):
+            self.alias(absorbed, "Cozy Bear")
+            self.con.execute(
+                "UPDATE entities SET merged_into = ?, merged_at = ?,"
+                " status = 'merged' WHERE entity_id = ?",
+                (survivor, ISO, absorbed),
+            )
+        self.con.commit()
+
+        code, out, err = self.run_kb(["split", "actor:Cozy Bear"])
+
+        self.assertEqual(code, 2)
+        self.assertEqual(out, "")
+        self.assertIn("The Dukes", err)
+        self.assertIn("Nobelium", err)
+        self.assertEqual(self.column(first, "merged_into"), survivor)
+
+    def test_a_split_does_not_resolve_through_an_alias_a_human_rejected(self):
+        absorbed = self.entity(name="Cozy Bear")
+        survivor = self.entity(name="Nobelium")
+        self.alias(absorbed, "Nobelium", status="rejected")
+        self.run_kb(["merge", "actor:Cozy Bear", "actor:Nobelium"])
+
+        code, out, err = self.run_kb(["split", "actor:Nobelium"])
+
+        self.assertEqual(code, 2)
+        self.assertEqual(out, "")
+        self.assertIn("not merged into anything", err)
+        self.assertEqual(self.column(absorbed, "merged_into"), survivor)
+
+    def test_a_split_frees_only_the_event_its_ref_names(self):
+        first = self.event(title="FortiOS flaw one")
+        second = self.event(title="FortiOS flaw two")
+        survivor = self.event(title="FortiOS flaw three")
+        self.run_kb(["merge", f"event:{first}", f"event:{survivor}"])
+        self.run_kb(["merge", f"event:{second}", f"event:{survivor}"])
+
+        code, out, err = self.run_kb(["split", f"event:{first}"])
+
+        self.assertEqual((code, err), (0, ""))
+        self.assertIn("FortiOS flaw one", out)
+        self.assertIsNone(self.column(first, "merged_into"))
+        self.assertEqual(self.column(second, "merged_into"), survivor)
+
+    def test_a_split_of_a_merge_this_tool_did_not_make_still_frees_the_entity(self):
+        survivor = self.entity(name="APT29")
+        absorbed = self.entity(name="The Dukes")
+        self.con.execute(
+            "UPDATE entities SET merged_into = ?, merged_at = ?, status = 'merged'"
+            " WHERE entity_id = ?",
+            (survivor, ISO, absorbed),
+        )
+        self.con.commit()
+
+        code, _, err = self.run_kb(["split", "actor:The Dukes"])
+
+        self.assertEqual((code, err), (0, ""))
+        self.assertIsNone(self.column(absorbed, "merged_into"))
+        self.assertEqual(self.column(absorbed, "status"), "provisional")
+
+
+class TestAlias(_KBCase):
+    def test_add_attaches_a_provisional_alias(self):
+        entity_id = self.entity(name="APT29")
+
+        code, out, err = self.run_kb(["alias", "add", "actor:APT29", "Cozy Bear"])
+
+        self.assertEqual((code, err), (0, ""))
+        self.assertIn("Cozy Bear", out)
+        (row,) = self.con.execute(
+            "SELECT entity_id, status, provenance FROM entity_aliases"
+        ).fetchall()
+        self.assertEqual(tuple(row), (entity_id, "provisional", "manual"))
+
+    def test_add_can_confirm_the_alias_outright(self):
+        self.entity(name="APT29")
+
+        code, out, _ = self.run_kb(
+            ["alias", "add", "actor:APT29", "Cozy Bear", "--confirm"]
+        )
+
+        self.assertEqual(code, 0)
+        self.assertIn("confirmed", out)
+        self.assertEqual(
+            self.con.execute("SELECT status FROM entity_aliases").fetchone()[0],
+            "confirmed",
+        )
+
+    def test_add_is_recorded_as_a_manual_decision(self):
+        entity_id = self.entity(name="APT29")
+
+        self.run_kb(["alias", "add", "actor:APT29", "Cozy Bear"])
+
+        (row,) = self.decision_rows()
+        self.assertEqual(row["actor"], "manual")
+        self.assertEqual(row["scope"], "alias")
+        self.assertEqual(row["decision"], "new")
+        self.assertEqual(row["chosen_id"], entity_id)
+        self.assertEqual(row["mention_text"], "Cozy Bear")
+
+    def test_add_refuses_a_name_another_entity_already_answers_to(self):
+        self.entity(name="APT29")
+        rival = self.entity(name="Turla")
+
+        code, out, err = self.run_kb(
+            ["alias", "add", "actor:APT29", "Turla", "--confirm"]
+        )
+
+        self.assertEqual(code, 2)
+        self.assertEqual(out, "")
+        self.assertIn(f"it already names Turla (#{rival})", err)
+        self.assertEqual(
+            self.con.execute("SELECT COUNT(*) FROM entity_aliases").fetchone()[0], 0
+        )
+        self.assertEqual(self.decision_rows(), [])
+
+    def test_add_refuses_an_alias_that_normalises_to_nothing(self):
+        self.entity(name="APT29")
+
+        code, _, err = self.run_kb(["alias", "add", "actor:APT29", "   "])
+
+        self.assertEqual(code, 2)
+        self.assertIn("empty", err)
+
+    def test_list_shows_each_alias_with_the_id_reject_needs(self):
+        entity_id = self.entity(name="APT29")
+        alias_id = self.alias(entity_id, "Cozy Bear", status="confirmed")
+
+        code, out, err = self.run_kb(["alias", "list", "actor:APT29"])
+
+        self.assertEqual((code, err), (0, ""))
+        self.assertIn(f"#{alias_id}", out)
+        self.assertIn("Cozy Bear", out)
+        self.assertIn("confirmed", out)
+        self.assertIn("1 aliases", out)
+
+    def test_list_carries_the_aliases_of_absorbed_entities_too(self):
+        survivor = self.entity(name="APT29")
+        absorbed = self.entity(name="The Dukes")
+        self.alias(absorbed, "Cozy Bear")
+        self.con.execute(
+            "UPDATE entities SET merged_into = ?, status = 'merged' WHERE entity_id = ?",
+            (survivor, absorbed),
+        )
+        self.con.commit()
+
+        code, out, _ = self.run_kb(["alias", "list", "actor:APT29"])
+
+        self.assertEqual(code, 0)
+        self.assertIn("Cozy Bear", out)
+
+    def test_list_json_round_trips(self):
+        entity_id = self.entity(name="APT29")
+        alias_id = self.alias(entity_id, "Cozy Bear")
+
+        code, out, _ = self.run_kb(["alias", "list", "actor:APT29", "--format", "json"])
+
+        self.assertEqual(code, 0)
+        (row,) = json.loads(out)
+        self.assertEqual(row["alias_id"], alias_id)
+        self.assertEqual(row["alias"], "Cozy Bear")
+        self.assertEqual(row["entity_id"], entity_id)
+
+    def test_list_on_an_entity_with_no_aliases_says_so(self):
+        self.entity(name="APT29")
+
+        code, out, err = self.run_kb(["alias", "list", "actor:APT29"])
+
+        self.assertEqual((code, err), (0, ""))
+        self.assertIn("0 aliases", out)
+
+    def test_reject_marks_the_alias_rejected_and_records_it(self):
+        entity_id = self.entity(name="APT29")
+        alias_id = self.alias(entity_id, "Cozy Bear", status="confirmed")
+
+        code, out, err = self.run_kb(["alias", "reject", str(alias_id)])
+
+        self.assertEqual((code, err), (0, ""))
+        self.assertIn("Cozy Bear", out)
+        self.assertEqual(
+            self.con.execute("SELECT status FROM entity_aliases").fetchone()[0],
+            "rejected",
+        )
+        (row,) = self.decision_rows()
+        self.assertEqual(row["actor"], "manual")
+        self.assertEqual(row["scope"], "alias")
+        self.assertEqual(row["decision"], "reject")
+        self.assertEqual(row["chosen_id"], entity_id)
+
+    def test_reject_refuses_an_alias_id_that_does_not_exist(self):
+        code, out, err = self.run_kb(["alias", "reject", "404"])
+
+        self.assertEqual(code, 2)
+        self.assertEqual(out, "")
+        self.assertIn("404", err)
+        self.assertEqual(self.decision_rows(), [])
+
+
+class TestAliasClaimants(_KBCase):
+    """A refusal names what actually blocked the alias, and nothing else."""
+
+    def test_only_the_confirmed_claimant_is_named(self):
+        self.entity(name="APT29")
+        sandworm = self.entity(name="Sandworm")
+        turla = self.entity(name="Turla")
+        self.alias(sandworm, "Nobelium", status="confirmed")
+        self.alias(turla, "Nobelium", status="provisional")
+
+        code, out, err = self.run_kb(
+            ["alias", "add", "actor:APT29", "Nobelium", "--confirm"]
+        )
+
+        self.assertEqual(code, 2)
+        self.assertEqual(out, "")
+        self.assertIn(f"Sandworm (#{sandworm})", err)
+        self.assertNotIn("Turla", err)
+
+
+class TestReadAndWritePathsAreSeparate(_KBCase):
+    """Read commands may never acquire a writable handle."""
+
+    def fingerprint(self):
+        return (
+            hashlib.sha256(Path(self.db_path).read_bytes()).hexdigest(),
+            sorted(os.listdir(self.dir)),
+        )
+
+    def test_no_read_command_touches_the_file(self):
+        entity_id = self.entity(name="APT29")
+        self.article("a1")
+        store.log_decision(
+            self.con,
+            run_id=None,
+            now=datetime.now(timezone.utc),
+            scope="entity",
+            decision="match",
+            method="llm_adjudicated",
+            chosen_id=entity_id,
+            confidence=0.9,
+        )
+        before = self.fingerprint()
+        commands = (
+            ["show", "actor:APT29"],
+            ["list", "actor"],
+            ["audit"],
+            ["articles", "--since", "7d"],
+            ["alias", "list", "actor:APT29"],
+        )
+
+        for argv in commands:
+            with self.subTest(command=argv[0]):
+                code, _, err = self.run_kb(argv)
+
+                self.assertEqual((code, err), (0, ""))
+                self.assertEqual(self.fingerprint(), before)
+
+    def test_a_write_command_does_change_the_file(self):
+        self.entity(name="APT29")
+        self.entity(name="The Dukes")
+        before = self.fingerprint()
+
+        code, _, _ = self.run_kb(["merge", "actor:The Dukes", "actor:APT29"])
+
+        self.assertEqual(code, 0)
+        self.assertNotEqual(self.fingerprint(), before)
+
+    def test_a_write_command_never_creates_the_database_it_was_pointed_at(self):
+        missing = os.path.join(self.dir, "typo.db")
+
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            code = kb.main(["merge", "actor:a", "actor:b", "--db", missing])
+
+        self.assertEqual(code, 2)
+        self.assertEqual(out.getvalue(), "")
+        self.assertIn("typo.db", err.getvalue())
+        self.assertFalse(os.path.exists(missing))
+
+    def _not_a_database(self) -> str:
+        path = os.path.join(self.dir, "config.yaml")
+        Path(path).write_text("anthropic:\n  api_key: sk-not-a-database\n")
+
+        return path
+
+    def test_a_read_command_refuses_a_file_that_is_not_a_database(self):
+        path = self._not_a_database()
+
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            code = kb.main(["articles", "--since", "7d", "--db", path])
+
+        self.assertEqual(code, 2)
+        self.assertEqual(out.getvalue(), "")
+        self.assertIn("config.yaml", err.getvalue())
+
+    def test_a_write_command_refuses_a_file_that_is_not_a_database(self):
+        path = self._not_a_database()
+        before = Path(path).read_bytes()
+
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            code = kb.main(["merge", "actor:a", "actor:b", "--db", path])
+
+        self.assertEqual(code, 2)
+        self.assertEqual(out.getvalue(), "")
+        self.assertIn("config.yaml", err.getvalue())
+        self.assertEqual(Path(path).read_bytes(), before)
+
+    def test_a_write_command_refuses_an_unmigrated_database(self):
+        stale = os.path.join(self.dir, "stale.db")
+        sqlite3.connect(stale).close()
+
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            code = kb.main(["merge", "actor:a", "actor:b", "--db", stale])
+
+        self.assertEqual(code, 2)
+        self.assertEqual(out.getvalue(), "")
+        self.assertIn("digest.py", err.getvalue())
 
 
 if __name__ == "__main__":

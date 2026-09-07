@@ -32,6 +32,19 @@ _MAX_SQL_VARIABLES = 900
 
 
 @dataclass(frozen=True)
+class AssertedFact:
+    """One fact as an article asserted it, with the span that was verified against it.
+
+    Commitment 5 travels here rather than inside `novelty.Fact`: Gate 1 compares
+    claims, and a span on the dataclass it compares would put provenance inside
+    every novelty comparison. A fact nobody quoted carries no span at all.
+    """
+
+    fact: novelty.Fact
+    evidence: str | None = None
+
+
+@dataclass(frozen=True)
 class FactVerdict:
     """One asserted fact, Gate 1's verdict on it, and the ledger row it landed on."""
 
@@ -234,16 +247,37 @@ def existing_facts(con: sqlite3.Connection, event_id: int) -> list[novelty.Fact]
     ]
 
 
+def _asserted(fact: novelty.Fact | AssertedFact) -> AssertedFact:
+    """Read a caller's fact as an assertion, whether or not it came with a span."""
+    if isinstance(fact, AssertedFact):
+        return fact
+
+    return AssertedFact(fact)
+
+
+def _span(evidence: str | None) -> str | None:
+    """Reduce a missing or blank span to NULL, keeping a real one character-exact.
+
+    An empty string in `evidence` would read back as a quotation of nothing, which
+    is a different claim from "nobody quoted this" and one no article ever made.
+    """
+    if not (evidence or "").strip():
+        return None
+
+    return evidence
+
+
 def _ledger_row(
     con: sqlite3.Connection,
     event_id: int,
-    fact: novelty.Fact,
+    asserted: AssertedFact,
     article_id: str | None,
     entry_id: int | None,
     stamp: str,
 ) -> int:
+    fact = asserted.fact
     known = con.execute(
-        "SELECT fact_id FROM event_facts"
+        "SELECT fact_id, numeric_value FROM event_facts"
         " WHERE event_id = ? AND fact_key = ? AND fact_value = ?",
         (event_id, fact.key, fact.value),
     ).fetchone()
@@ -251,8 +285,8 @@ def _ledger_row(
     if known is None:
         cur = con.execute(
             "INSERT INTO event_facts (event_id, fact_key, fact_value, numeric_value,"
-            " first_article_id, first_entry_id, first_seen_at)"
-            " VALUES (?, ?, ?, ?, ?, ?, ?)",
+            " first_article_id, first_entry_id, first_seen_at, evidence)"
+            " VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
             (
                 event_id,
                 fact.key,
@@ -261,21 +295,44 @@ def _ledger_row(
                 article_id,
                 entry_id,
                 stamp,
+                _span(asserted.evidence),
             ),
         )
 
         return cur.lastrowid
 
+    if known["numeric_value"] == fact.numeric:
+        # Only the row's standing changed. Its value is the one it always carried,
+        # so the span and citation it already holds still prove exactly that.
+        con.execute(
+            "UPDATE event_facts SET superseded_at = NULL, superseded_by = NULL"
+            " WHERE fact_id = ?",
+            (known["fact_id"],),
+        )
+
+        return known["fact_id"]
+
     # The number is refreshed as well as the row revived: Gate 1 judged this assertion
     # novel on the strength of the new figure, and a ledger left on the old one would
     # report the wrong scale and judge the same figure novel again on every later run.
+    # Span and citation move with it, because commitment 5 is that the quotation
+    # beside a claim proves that claim: the sentence that proved 50,000 customers
+    # proves nothing about 2.6 million, and leaving it there would show the reader a
+    # figure no cited article ever printed.
     con.execute(
         "UPDATE event_facts SET superseded_at = NULL, superseded_by = NULL,"
-        " numeric_value = ? WHERE fact_id = ?",
-        (fact.numeric, known[0]),
+        " numeric_value = ?, evidence = ?, first_article_id = ?, first_entry_id = ?"
+        " WHERE fact_id = ?",
+        (
+            fact.numeric,
+            _span(asserted.evidence),
+            article_id,
+            entry_id,
+            known["fact_id"],
+        ),
     )
 
-    return known[0]
+    return known["fact_id"]
 
 
 def _supersede(
@@ -297,12 +354,15 @@ def record_facts(
     con: sqlite3.Connection,
     *,
     event_id: int,
-    facts: list[novelty.Fact],
+    facts: Sequence[novelty.Fact | AssertedFact],
     article_id: str | None,
     entry_id: int | None,
     now: datetime,
 ) -> list[FactVerdict]:
     """Put each asserted fact through Gate 1 and write the ones that add knowledge.
+
+    A fact may be given bare or as an `AssertedFact` carrying the verified span that
+    supports it; the span is recorded with the row and never shown to Gate 1.
 
     Facts accepted earlier in the same call count as in force for the ones after
     them, so a batch asserting the same victim twice records it once.
@@ -313,14 +373,15 @@ def record_facts(
     in_force = existing_facts(con, target)
     verdicts = []
 
-    for fact in facts:
+    for asserted in (_asserted(entry) for entry in facts):
+        fact = asserted.fact
         novel, reason = novelty.is_novel(fact, in_force)
 
         if not novel:
             verdicts.append(FactVerdict(fact, False, reason, None))
             continue
 
-        fact_id = _ledger_row(con, target, fact, article_id, entry_id, stamp)
+        fact_id = _ledger_row(con, target, asserted, article_id, entry_id, stamp)
 
         if fact.key in SINGLE_VALUED_KEYS:
             _supersede(con, ids, fact, fact_id, stamp)
@@ -381,7 +442,11 @@ def timeline(
 
 
 def facts_in_force(con: sqlite3.Connection, event_id: int) -> list[dict]:
-    """The ledger rows still in force, oldest first, with the article that first said so."""
+    """The ledger rows in force, oldest first, with the span and article proving each.
+
+    For a fact whose figure a later article revised, that is the article carrying
+    the revision: a quotation only earns its place beside the value it proves.
+    """
     ids = _targets(con, event_id)
     rows = con.execute(
         "SELECT f.*, a.title, a.url, a.source, a.published_at FROM event_facts f"

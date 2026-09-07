@@ -9,8 +9,11 @@ from pathlib import Path
 from unittest.mock import patch
 
 import digest
+import extract
 import relevance
+import resolve
 import store
+from fetcher import FetchPolicy, FetchResult
 from mailer import SendError
 
 IN_WINDOW = datetime(2026, 9, 7, 5, 0, tzinfo=timezone.utc)
@@ -22,7 +25,14 @@ _ROUTE_HEADS = {
     "summary": relevance.SUMMARY_SYSTEM.split("\n", 1)[0],
     "intro": relevance.INTRO_SYSTEM.split("\n", 1)[0],
     "actions": relevance.ACTIONS_SYSTEM.split("\n", 1)[0],
+    "extract": extract.EXTRACT_SYSTEM.split("\n", 1)[0],
+    "adjudicate": resolve.ADJUDICATION_SYSTEM.split("\n", 1)[0],
 }
+
+
+def _title_of(extract_prompt: str) -> str:
+    """The article title the extraction prompt opens with, keying the canned answer."""
+    return extract_prompt.split("\n", 1)[0].removeprefix("Title: ")
 
 
 def _route_of(system: str) -> str:
@@ -78,12 +88,16 @@ class _FakeClient:
         intro="Two breaches, one patch.",
         actions=(),
         unparseable=(),
+        extractions=None,
+        adjudication=None,
     ):
         self.scores = dict(scores or {})
         self.summaries = dict(summaries or {})
         self.intro = intro
         self.actions = list(actions)
         self.unparseable = set(unparseable)
+        self.extractions = dict(extractions or {})
+        self.adjudication = adjudication
         self.calls = []
         self.messages = _FakeMessages(self)
 
@@ -93,6 +107,12 @@ class _FakeClient:
         prompt = kwargs["messages"][0]["content"]
         if any(f"id={i!r}" in prompt for i in self.unparseable):
             return _ParsedMessage(None)
+
+        if route == "extract":
+            return _ParsedMessage(self.extractions.get(_title_of(prompt)))
+
+        if route == "adjudicate":
+            return _ParsedMessage(self.adjudication)
 
         return self._response(route)
 
@@ -187,6 +207,84 @@ def _pending(
     }
 
 
+SPAN = "Fortinet has released FortiOS 7.4.7"
+
+
+def _reported(article_id="a1", **over):
+    """An article whose snippet carries the span every canned extraction quotes."""
+    return _article(
+        article_id, snippet=f"{SPAN}, closing the {article_id} flaw.", **over
+    )
+
+
+def _extraction(title="Title a1", **over):
+    fields = {
+        "event_title": f"Event behind {title}",
+        "event_kind": "vulnerability",
+        "severity": "high",
+        "development_type": "initial_report",
+        "delta_summary": "First report of the flaw.",
+        "entities": [
+            extract.ExtractedEntity(
+                name="Fortinet",
+                entity_type="vendor",
+                role="affected",
+                mention_text="Fortinet",
+                evidence=SPAN,
+            )
+        ],
+        "facts": [
+            extract.ExtractedFact(
+                key="patch_status",
+                value="patch_available",
+                numeric=None,
+                evidence=SPAN,
+            )
+        ],
+    }
+    fields.update(over)
+
+    return extract.Extraction(**fields)
+
+
+class _FrozenClock(datetime):
+    """A clock that never moves, so two rendered emails are comparable."""
+
+    @classmethod
+    def now(cls, tz=None):
+        return datetime(2026, 9, 7, 6, 30, tzinfo=tz)
+
+
+class _FakeFetcher:
+    """Stands in for the Fetcher class and for the single instance a run builds."""
+
+    def __init__(self, bodies=None, error=None, cap=None):
+        self.bodies = dict(bodies or {})
+        self.error = error
+        self.cap = cap
+        self.policies = []
+        self.urls = []
+
+    def __call__(self, policy=None):
+        self.policies.append(policy)
+
+        return self
+
+    def fetch(self, url):
+        self.urls.append(url)
+        if self.error is not None:
+            raise self.error
+
+        if self.cap is not None and len(self.urls) > self.cap:
+            return FetchResult(url, None, "rate_capped", "per-run fetch limit reached")
+
+        body = self.bodies.get(url)
+        if body is None:
+            return FetchResult(url, None, "http_error", "HTTP 404")
+
+        return FetchResult(url, body, "ok")
+
+
 class _DigestRun(unittest.TestCase):
     """Drives digest.main against a real database, faking only the outside world."""
 
@@ -203,6 +301,7 @@ class _DigestRun(unittest.TestCase):
         self.api_keys = []
         self.emails = []
         self.send_error = None
+        self.fetcher = _FakeFetcher()
         self.log_text = ""
 
     def _fetch(self, cfg):
@@ -231,6 +330,7 @@ class _DigestRun(unittest.TestCase):
                 patch("digest.fetch_rss_articles", side_effect=self._fetch),
                 patch("digest.send_digest", side_effect=self._send),
                 patch("digest._utc_now", return_value=now),
+                patch("digest.Fetcher", self.fetcher),
                 patch("llm.build_client", side_effect=self._build_client),
             ):
                 code = digest.main(argv)
@@ -268,6 +368,23 @@ class _DigestRun(unittest.TestCase):
             ]
         finally:
             con.close()
+
+    def rows(self, sql, path=None):
+        con = self._open(path)
+        try:
+            return [dict(row) for row in con.execute(sql)]
+        finally:
+            con.close()
+
+    def events(self, path=None):
+        return self.rows("SELECT * FROM events ORDER BY event_id", path)
+
+    def facts(self, path=None):
+        return self.rows(
+            "SELECT fact_key, fact_value, evidence, first_article_id FROM event_facts"
+            " ORDER BY fact_id",
+            path,
+        )
 
     def last_run(self, path=None):
         return self.runs(path)[-1]
@@ -337,17 +454,19 @@ class EmittingRunTest(_DigestRun):
         self.assertEqual(self.client.count("summary"), 1)
         self.assertEqual(self.client.count("actions"), 1)
         self.assertEqual(self.client.count("intro"), 1)
-        self.assertEqual(run["llm_calls"], 4)
-        self.assertEqual(run["input_tokens"], 40)
-        self.assertEqual(run["output_tokens"], 20)
+        self.assertEqual(self.client.count("extract"), 2)
+        self.assertEqual(run["llm_calls"], 6)
+        self.assertEqual(run["input_tokens"], 60)
+        self.assertEqual(run["output_tokens"], 30)
 
     def test_the_configured_model_and_api_key_are_used(self):
         self.run_digest(IN_WINDOW)
 
+        digest_calls = [
+            kwargs for route, kwargs in self.client.calls if route != "extract"
+        ]
         self.assertEqual(self.api_keys, ["test-key"])
-        self.assertEqual(
-            {kwargs["model"] for _, kwargs in self.client.calls}, {"test-model"}
-        )
+        self.assertEqual({kwargs["model"] for kwargs in digest_calls}, {"test-model"})
 
     def test_the_relevance_verdicts_and_summaries_are_persisted(self):
         self.run_digest(IN_WINDOW)
@@ -367,7 +486,8 @@ class EmittingRunTest(_DigestRun):
 
         self.assertEqual(code, 0)
         self.assertEqual(len(self.emails), 1)
-        self.assertEqual(self.client.calls, [])
+        self.assertEqual(self.client.count("relevance"), 0)
+        self.assertEqual(self.client.count("intro"), 0)
         self.assertIn("already_sent_today", self.log_text)
         self.assertEqual(self.last_run()["emitted"], 0)
 
@@ -395,7 +515,9 @@ class NonEmittingRunTest(_DigestRun):
 
         self.assertEqual(code, 0)
         self.assertEqual(self.emails, [])
-        self.assertEqual(self.client.calls, [])
+        self.assertEqual(self.client.count("relevance"), 0)
+        self.assertEqual(self.client.count("summary"), 0)
+        self.assertEqual(self.client.count("intro"), 0)
         self.assertIn("outside_window", self.log_text)
 
         row = self.articles()["a1"]
@@ -786,6 +908,619 @@ class CrashTest(_DigestRun):
         self.assertIn("feed reader exploded", run["error"])
         self.assertIsNotNone(run["finished_at"])
         self.assertEqual(self.emails, [])
+
+    def test_a_run_row_that_cannot_be_opened_exits_non_zero(self):
+        with patch(
+            "digest.store.start_run",
+            side_effect=sqlite3.OperationalError("database is locked"),
+        ):
+            code = self.run_digest(IN_WINDOW)
+
+        self.assertEqual(code, 1)
+        self.assertIn("database is locked", self.log_text)
+        self.assertEqual(self.emails, [])
+        self.assertFalse(self.db.with_name("state.db-wal").exists())
+
+    def test_a_run_row_that_cannot_be_closed_exits_non_zero_without_a_retry(self):
+        self.fetched = [_article("a1")]
+        self.client = _FakeClient(scores={"a1": True}, summaries={"a1": "s"})
+
+        with patch(
+            "digest.store.finish_run",
+            side_effect=sqlite3.OperationalError("database is locked"),
+        ) as finish:
+            code = self.run_digest(IN_WINDOW)
+
+        self.assertEqual(code, 1)
+        self.assertEqual(finish.call_count, 1)
+        self.assertEqual(len(self.emails), 1)
+        self.assertIn("database is locked", self.log_text)
+        self.assertFalse(self.db.with_name("state.db-wal").exists())
+
+
+class KnowledgeBaseTest(_DigestRun):
+    """Every run parses what it ingested into events, whether or not it emails."""
+
+    def setUp(self):
+        super().setUp()
+        self.fetched = [_reported("a1")]
+        self.client = _FakeClient(
+            scores={"a1": True},
+            summaries={"a1": "Patch it today."},
+            extractions={"Title a1": _extraction()},
+        )
+
+    def test_an_ingested_article_becomes_an_event_carrying_its_facts(self):
+        self.run_digest(IN_WINDOW)
+
+        self.assertEqual([e["title"] for e in self.events()], ["Event behind Title a1"])
+        self.assertEqual(
+            self.facts(),
+            [
+                {
+                    "fact_key": "patch_status",
+                    "fact_value": "patch_available",
+                    "evidence": SPAN,
+                    "first_article_id": "a1",
+                }
+            ],
+        )
+
+    def test_the_parsed_article_is_stamped_extracted_and_resolved(self):
+        self.run_digest(IN_WINDOW)
+
+        row = self.articles()["a1"]
+        self.assertEqual(row["extracted_at"], IN_WINDOW.isoformat())
+        self.assertEqual(row["resolved_at"], IN_WINDOW.isoformat())
+
+    def test_the_run_counts_what_the_knowledge_base_built(self):
+        self.run_digest(IN_WINDOW)
+
+        run = self.last_run()
+        self.assertEqual(run["outcome"], "ok")
+        self.assertEqual(run["articles_extracted"], 1)
+        self.assertEqual(run["events_created"], 1)
+
+    def test_the_knowledge_base_is_built_on_a_run_that_sends_nothing(self):
+        self.seed_emission(YESTERDAY_EVENING)
+
+        code = self.run_digest(OUTSIDE_WINDOW)
+
+        self.assertEqual(code, 0)
+        self.assertEqual(self.emails, [])
+        self.assertEqual([e["title"] for e in self.events()], ["Event behind Title a1"])
+        self.assertEqual(self.client.count("relevance"), 0)
+
+    def test_an_article_is_never_extracted_twice(self):
+        self.run_digest(IN_WINDOW)
+        self.run_digest(IN_WINDOW.replace(hour=7))
+
+        self.assertEqual(self.client.count("extract"), 1)
+        self.assertEqual(len(self.events()), 1)
+
+    def test_an_article_the_model_could_not_parse_is_not_counted_as_extracted(self):
+        self.client = _FakeClient(scores={"a1": True}, summaries={"a1": "Patch it."})
+
+        self.run_digest(IN_WINDOW)
+
+        run = self.last_run()
+        self.assertEqual(run["outcome"], "ok")
+        self.assertEqual(run["articles_extracted"], 0)
+        self.assertEqual(run["events_created"], 0)
+        self.assertEqual(self.events(), [])
+
+
+class ExtractionScopeTest(_DigestRun):
+    """Every security article, plus whatever else cleared relevance."""
+
+    def setUp(self):
+        super().setUp()
+        self.fetched = [
+            _reported("sec", category="Security"),
+            _reported("nerd", category="Nerds"),
+        ]
+        self.extractions = {
+            "Title sec": _extraction("Title sec"),
+            "Title nerd": _extraction("Title nerd"),
+        }
+        self.client = _FakeClient(
+            scores={"sec": False, "nerd": False}, extractions=self.extractions
+        )
+
+    def test_a_security_article_is_extracted_even_when_it_never_reached_the_reader(
+        self,
+    ):
+        self.run_digest(IN_WINDOW)
+
+        rows = self.articles()
+        self.assertEqual(rows["sec"]["relevant"], 0)
+        self.assertIsNotNone(rows["sec"]["extracted_at"])
+        self.assertIsNone(rows["nerd"]["extracted_at"])
+
+    def test_another_category_is_extracted_only_once_it_has_passed_relevance(self):
+        self.client = _FakeClient(
+            scores={"sec": False, "nerd": True},
+            summaries={"nerd": "Worth a read."},
+            extractions=self.extractions,
+        )
+
+        self.run_digest(IN_WINDOW)
+        self.assertIsNone(self.articles()["nerd"]["extracted_at"])
+
+        later = IN_WINDOW.replace(hour=7)
+        self.run_digest(later)
+        self.assertEqual(self.articles()["nerd"]["extracted_at"], later.isoformat())
+
+    def test_the_security_category_name_comes_from_the_config(self):
+        self.cfg = _cfg(knowledge_base={"security_category": "Beveiliging"})
+        self.fetched = [
+            _reported("nl", category="Beveiliging"),
+            _reported("sec", category="Security"),
+        ]
+        self.client = _FakeClient(
+            scores={"nl": False, "sec": False},
+            extractions={
+                "Title nl": _extraction("Title nl"),
+                "Title sec": _extraction("Title sec"),
+            },
+        )
+
+        self.run_digest(IN_WINDOW)
+
+        rows = self.articles()
+        self.assertIsNotNone(rows["nl"]["extracted_at"])
+        self.assertIsNone(rows["sec"]["extracted_at"])
+
+    def test_an_empty_knowledge_base_section_is_read_as_no_settings(self):
+        self.cfg = _cfg(knowledge_base=None)
+        self.fetched = [_reported("sec", category="Security")]
+        self.client = _FakeClient(
+            scores={"sec": False}, extractions={"Title sec": _extraction("Title sec")}
+        )
+
+        self.run_digest(IN_WINDOW)
+
+        self.assertEqual(self.last_run()["outcome"], "ok")
+        self.assertEqual(
+            [e["title"] for e in self.events()], ["Event behind Title sec"]
+        )
+
+
+class KnowledgeBaseFailureTest(_DigestRun):
+    """A knowledge base that can take down the digest is worse than no knowledge base."""
+
+    def setUp(self):
+        super().setUp()
+        self.fetched = [_reported("a1"), _reported("a2")]
+        self.client = _FakeClient(
+            scores={"a1": True, "a2": False},
+            summaries={"a1": "Exploited in the wild."},
+            intro="One thing matters.",
+            extractions={"Title a1": _extraction()},
+        )
+
+    def _broken_run(self, now=IN_WINDOW):
+        with patch(
+            "digest.resolve.run",
+            side_effect=RuntimeError("the knowledge base fell over"),
+        ):
+            return self.run_digest(now)
+
+    def test_kb_failure_does_not_prevent_digest(self):
+        code = self._broken_run()
+
+        _, html = self.only_email()
+        self.assertEqual(code, 0)
+        self.assertIn("Title a1", html)
+        self.assertIn("Exploited in the wild.", html)
+        self.assertNotIn("Title a2", html)
+        self.assertEqual(self.articles()["a1"]["sent_at"], IN_WINDOW.isoformat())
+        self.assertEqual(self.last_run()["emitted"], 1)
+        self.assertIsNotNone(self.last_run()["finished_at"])
+
+    def test_a_failed_knowledge_base_step_makes_the_run_partial(self):
+        self._broken_run()
+
+        run = self.last_run()
+        self.assertEqual(run["outcome"], "partial")
+        self.assertEqual(run["articles_extracted"], 0)
+        self.assertEqual(run["events_created"], 0)
+        self.assertIsNone(run["error"])
+        self.assertIn("the knowledge base fell over", self.log_text)
+
+    def _write_then_raise(self, con, *args, **kwargs):
+        con.execute(
+            "INSERT INTO entities (entity_type, canonical_name, name_norm,"
+            " first_seen_at, last_seen_at) VALUES ('actor', 'Ghost', 'ghost', ?, ?)",
+            (IN_WINDOW.isoformat(), IN_WINDOW.isoformat()),
+        )
+
+        raise RuntimeError("the knowledge base fell over")
+
+    def test_a_half_written_knowledge_base_is_not_committed_by_the_email(self):
+        with patch("digest.resolve.run", side_effect=self._write_then_raise):
+            code = self.run_digest(IN_WINDOW)
+
+        self.assertEqual(code, 0)
+        self.assertEqual(len(self.emails), 1)
+        self.assertEqual(self.last_run()["outcome"], "partial")
+        self.assertEqual(self.rows("SELECT canonical_name FROM entities"), [])
+
+    def test_a_failing_extraction_batch_query_still_sends_the_digest(self):
+        with patch(
+            "digest.store.articles_for_extraction",
+            side_effect=sqlite3.OperationalError("database is locked"),
+        ):
+            code = self.run_digest(IN_WINDOW)
+
+        self.assertEqual(code, 0)
+        self.assertEqual(len(self.emails), 1)
+        run = self.last_run()
+        self.assertEqual(run["outcome"], "partial")
+        self.assertIsNone(run["error"])
+        self.assertEqual(run["emitted"], 1)
+
+    def _failing_body_write(self):
+        real = store.upsert_article
+        stamped = []
+
+        def failing(con, article, run_id, now):
+            if "body_fetched_at" not in article:
+                return real(con, article, run_id, now)
+
+            stamped.append(article["id"])
+            if len(stamped) == 2:
+                raise sqlite3.OperationalError("database is locked")
+
+            return real(con, article, run_id, now)
+
+        return failing, stamped
+
+    def test_a_body_write_that_fails_mid_batch_leaves_the_rest_for_next_run(self):
+        failing, stamped = self._failing_body_write()
+
+        with patch("digest.store.upsert_article", side_effect=failing):
+            code = self.run_digest(IN_WINDOW)
+
+        self.assertEqual(code, 0)
+        self.assertEqual(len(self.emails), 1)
+        self.assertEqual(self.last_run()["outcome"], "partial")
+        rows = self.articles()
+        self.assertIsNotNone(rows[stamped[0]]["body_fetched_at"])
+        self.assertIsNone(rows[stamped[1]]["body_fetched_at"])
+
+    def test_the_article_a_failed_body_write_skipped_is_fetched_next_run(self):
+        failing, stamped = self._failing_body_write()
+        with patch("digest.store.upsert_article", side_effect=failing):
+            self.run_digest(IN_WINDOW)
+
+        self.run_digest(IN_WINDOW.replace(hour=7))
+
+        self.assertIsNotNone(self.articles()[stamped[1]]["body_fetched_at"])
+        self.assertEqual(self.last_run()["outcome"], "ok")
+
+    def test_the_next_run_builds_what_the_failed_one_missed(self):
+        self._broken_run()
+
+        self.run_digest(IN_WINDOW.replace(hour=7))
+
+        self.assertEqual([e["title"] for e in self.events()], ["Event behind Title a1"])
+        self.assertEqual(self.last_run()["outcome"], "ok")
+
+
+class BodyFetchTest(_DigestRun):
+    """Extraction reads more than an RSS blurb, and each URL is tried exactly once."""
+
+    URL = "https://example.test/a1"
+    BODY = f"{SPAN} after a long investigation."
+    OTHER_URL = "https://example.test/a2"
+    OTHER_BODY = f"{SPAN} after the a2 investigation."
+
+    def setUp(self):
+        super().setUp()
+        self.fetched = [_reported("a1")]
+        self.fetcher = _FakeFetcher(bodies={self.URL: self.BODY})
+        self.client = _FakeClient(extractions={"Title a1": _extraction()})
+
+    def _extract_prompts(self):
+        return [
+            kwargs["messages"][0]["content"]
+            for kwargs in self.client.kwargs_for("extract")
+        ]
+
+    def test_the_body_is_fetched_stored_and_handed_to_extraction(self):
+        self.run_digest(IN_WINDOW)
+
+        row = self.articles()["a1"]
+        self.assertEqual(self.fetcher.urls, [self.URL])
+        self.assertEqual(row["body"], self.BODY)
+        self.assertEqual(row["body_fetched_at"], IN_WINDOW.isoformat())
+        self.assertIn("after a long investigation", self._extract_prompts()[0])
+
+    def test_a_url_that_could_not_be_fetched_is_never_tried_again(self):
+        self.fetcher = _FakeFetcher()
+        self.client = _FakeClient()
+
+        self.run_digest(IN_WINDOW)
+        self.run_digest(IN_WINDOW.replace(hour=7))
+
+        row = self.articles()["a1"]
+        self.assertEqual(self.fetcher.urls, [self.URL])
+        self.assertEqual(self.client.count("extract"), 2)
+        self.assertIsNone(row["body"])
+        self.assertEqual(row["body_fetched_at"], IN_WINDOW.isoformat())
+
+    def test_a_body_already_fetched_is_reused_rather_than_fetched_again(self):
+        self.client = _FakeClient()
+
+        self.run_digest(IN_WINDOW)
+        self.run_digest(IN_WINDOW.replace(hour=7))
+
+        self.assertEqual(self.fetcher.urls, [self.URL])
+        self.assertIn("after a long investigation", self._extract_prompts()[1])
+
+    def test_a_batch_that_fetches_one_article_keeps_the_other_its_stored_body(self):
+        self.client = _FakeClient()
+        self.run_digest(IN_WINDOW)
+
+        self.fetched = [_reported("a1"), _reported("a2")]
+        self.run_digest(IN_WINDOW.replace(hour=7))
+
+        self.assertEqual(self.fetcher.urls, [self.URL, "https://example.test/a2"])
+        for prompt in self._extract_prompts():
+            if _title_of(prompt) == "Title a1":
+                self.assertIn("after a long investigation", prompt)
+
+    def test_an_article_the_run_never_tried_to_fetch_is_left_untouched(self):
+        self.fetched = [_reported("a1"), _reported("a2")]
+        self.fetcher = _FakeFetcher(
+            bodies={self.URL: self.BODY, self.OTHER_URL: self.OTHER_BODY}, cap=1
+        )
+        self.client = _FakeClient(
+            extractions={
+                "Title a1": _extraction(),
+                "Title a2": _extraction("Title a2"),
+            }
+        )
+
+        self.run_digest(IN_WINDOW)
+
+        rows = self.articles()
+        self.assertIsNone(rows["a2"]["body_fetched_at"])
+        self.assertIsNone(rows["a2"]["body"])
+        self.assertIsNone(rows["a2"]["extracted_at"])
+        self.assertEqual(rows["a1"]["body_fetched_at"], IN_WINDOW.isoformat())
+        self.assertEqual([_title_of(p) for p in self._extract_prompts()], ["Title a1"])
+
+    def test_the_next_run_fetches_the_body_the_cap_denied(self):
+        self.fetched = [_reported("a1"), _reported("a2")]
+        self.fetcher = _FakeFetcher(
+            bodies={self.URL: self.BODY, self.OTHER_URL: self.OTHER_BODY}, cap=1
+        )
+        self.client = _FakeClient(
+            extractions={
+                "Title a1": _extraction(),
+                "Title a2": _extraction("Title a2"),
+            }
+        )
+        self.run_digest(IN_WINDOW)
+
+        self.fetcher = _FakeFetcher(bodies={self.OTHER_URL: self.OTHER_BODY})
+        self.run_digest(IN_WINDOW.replace(hour=7))
+
+        rows = self.articles()
+        self.assertEqual(self.fetcher.urls, [self.OTHER_URL])
+        self.assertEqual(rows["a2"]["body"], self.OTHER_BODY)
+        self.assertEqual(
+            rows["a2"]["body_fetched_at"], IN_WINDOW.replace(hour=7).isoformat()
+        )
+        self.assertIn("the a2 investigation", self._extract_prompts()[-1])
+
+    def test_a_batch_mixing_a_stored_body_with_a_new_url_extracts_both(self):
+        self.client = _FakeClient()
+        self.run_digest(IN_WINDOW)
+
+        self.fetched = [_reported("a1"), _reported("a2")]
+        self.fetcher = _FakeFetcher(bodies={self.OTHER_URL: self.OTHER_BODY})
+        self.client = _FakeClient(
+            extractions={
+                "Title a1": _extraction(),
+                "Title a2": _extraction("Title a2"),
+            }
+        )
+        self.run_digest(IN_WINDOW.replace(hour=7))
+
+        self.assertEqual(self.fetcher.urls, [self.OTHER_URL])
+        self.assertEqual(self.last_run()["outcome"], "ok")
+        prompts = {_title_of(prompt): prompt for prompt in self._extract_prompts()}
+        self.assertIn("after a long investigation", prompts["Title a1"])
+        self.assertIn("the a2 investigation", prompts["Title a2"])
+
+    def test_a_failed_fetch_still_extracts_from_the_snippet(self):
+        self.fetcher = _FakeFetcher()
+
+        self.run_digest(IN_WINDOW)
+
+        self.assertIsNone(self.articles()["a1"]["body"])
+        self.assertEqual([e["title"] for e in self.events()], ["Event behind Title a1"])
+
+    def test_a_fetcher_that_raises_does_not_stop_extraction(self):
+        self.fetcher = _FakeFetcher(error=RuntimeError("the socket exploded"))
+
+        self.run_digest(IN_WINDOW)
+
+        self.assertEqual(self.last_run()["outcome"], "ok")
+        self.assertEqual([e["title"] for e in self.events()], ["Event behind Title a1"])
+        self.assertEqual(
+            self.articles()["a1"]["body_fetched_at"], IN_WINDOW.isoformat()
+        )
+
+    def test_one_fetcher_serves_the_whole_batch(self):
+        self.fetched = [_reported("a1"), _reported("a2")]
+
+        self.run_digest(IN_WINDOW)
+
+        self.assertEqual(len(self.fetcher.policies), 1)
+        self.assertEqual(self.fetcher.urls, [self.URL, "https://example.test/a2"])
+
+    def test_nothing_left_to_fetch_builds_no_fetcher_at_all(self):
+        self.client = _FakeClient()
+        self.run_digest(IN_WINDOW)
+
+        self.run_digest(IN_WINDOW.replace(hour=7))
+
+        self.assertEqual(len(self.fetcher.policies), 1)
+
+
+class FetchPolicyTest(_DigestRun):
+    """Politeness is a correctness requirement, so the limits are configurable but not off."""
+
+    def setUp(self):
+        super().setUp()
+        self.fetched = [_reported("a1")]
+
+    def test_the_policy_defaults_to_the_fetchers_own_limits(self):
+        self.run_digest(IN_WINDOW)
+
+        self.assertEqual(self.fetcher.policies, [FetchPolicy()])
+
+    def test_a_configured_limit_reaches_the_fetcher(self):
+        self.cfg = _cfg(
+            knowledge_base={
+                "fetch": {"max_fetches_per_run": 3, "min_host_interval_s": 5.0}
+            }
+        )
+
+        self.run_digest(IN_WINDOW)
+
+        policy = self.fetcher.policies[0]
+        self.assertEqual(policy.max_fetches_per_run, 3)
+        self.assertEqual(policy.min_host_interval_s, 5.0)
+        self.assertEqual(policy.timeout_s, FetchPolicy().timeout_s)
+
+    def test_robots_may_not_be_switched_off_from_the_config(self):
+        self.cfg = _cfg(knowledge_base={"fetch": {"respect_robots": False}})
+
+        self.run_digest(IN_WINDOW)
+
+        self.assertTrue(self.fetcher.policies[0].respect_robots)
+        self.assertIn("respect_robots", self.log_text)
+
+    def test_an_unknown_fetch_setting_is_ignored_with_a_warning(self):
+        self.cfg = _cfg(knowledge_base={"fetch": {"parallelism": 8}})
+
+        self.run_digest(IN_WINDOW)
+
+        self.assertEqual(self.fetcher.policies, [FetchPolicy()])
+        self.assertIn("parallelism", self.log_text)
+
+
+class DryRunTest(_DigestRun):
+    """A dry run does everything except reach the reader or burn state."""
+
+    def setUp(self):
+        super().setUp()
+        self.fetched = [_reported("a1")]
+        self.client = _FakeClient(
+            scores={"a1": True},
+            summaries={"a1": "Patch today."},
+            intro="One thing.",
+            extractions={"Title a1": _extraction()},
+        )
+        self.target = self.tmpdir / "digest.html"
+
+    def _argv(self, *extra):
+        return ["--db", str(self.db), *extra]
+
+    def test_dry_run_never_sends(self):
+        code = self.run_digest(IN_WINDOW, argv=self._argv("--dry-run"))
+
+        self.assertEqual(code, 0)
+        self.assertEqual(self.emails, [])
+        self.assertIn("Dry run", self.log_text)
+
+    def test_a_dry_run_records_no_emission_and_marks_nothing_sent(self):
+        self.run_digest(IN_WINDOW, argv=self._argv("--dry-run"))
+
+        run = self.last_run()
+        self.assertEqual(run["emitted"], 0)
+        self.assertIsNone(run["email_sent_at"])
+        self.assertIsNone(self.articles()["a1"]["sent_at"])
+
+    def test_the_next_real_run_still_sends_what_the_dry_run_composed(self):
+        self.run_digest(IN_WINDOW, argv=self._argv("--dry-run"))
+
+        later = IN_WINDOW.replace(hour=6)
+        code = self.run_digest(later)
+
+        _, html = self.only_email()
+        self.assertEqual(code, 0)
+        self.assertIn("Patch today.", html)
+        self.assertEqual(self.articles()["a1"]["sent_at"], later.isoformat())
+
+    def test_a_dry_run_still_builds_the_knowledge_base(self):
+        self.run_digest(IN_WINDOW, argv=self._argv("--dry-run"))
+
+        self.assertEqual([e["title"] for e in self.events()], ["Event behind Title a1"])
+        self.assertEqual(self.last_run()["articles_extracted"], 1)
+
+    def test_render_to_writes_the_html_that_would_have_been_sent(self):
+        self.run_digest(
+            IN_WINDOW, argv=self._argv("--dry-run", "--render-to", str(self.target))
+        )
+
+        html = self.target.read_text(encoding="utf-8")
+        self.assertEqual(self.emails, [])
+        self.assertIn("Title a1", html)
+        self.assertIn("Patch today.", html)
+
+    def test_render_to_on_a_real_run_writes_exactly_what_was_emailed(self):
+        self.run_digest(IN_WINDOW, argv=self._argv("--render-to", str(self.target)))
+
+        _, html = self.only_email()
+        self.assertEqual(self.target.read_text(encoding="utf-8"), html)
+
+    def test_a_run_with_nothing_to_send_writes_no_file(self):
+        self.fetched = []
+
+        self.run_digest(
+            IN_WINDOW, argv=self._argv("--dry-run", "--render-to", str(self.target))
+        )
+
+        self.assertFalse(self.target.exists())
+
+
+class InvisibilityTest(_DigestRun):
+    """Phase 2 is invisible: nothing in the knowledge base may reach the email."""
+
+    def _email_from(self, db_name, extractions):
+        self.db = self.tmpdir / db_name
+        self.emails = []
+        self.fetched = [_reported("a1"), _reported("a2")]
+        self.fetcher = _FakeFetcher()
+        self.client = _FakeClient(
+            scores={"a1": True, "a2": True},
+            summaries={"a1": "Patch today.", "a2": "Watch this one."},
+            intro="Two things.",
+            actions=["Patch the appliance"],
+            extractions=extractions,
+        )
+
+        with patch("templates.datetime", _FrozenClock):
+            self.run_digest(IN_WINDOW)
+
+        return self.only_email()[1]
+
+    def test_a_populated_knowledge_base_produces_the_same_email_as_an_empty_one(self):
+        populated = self._email_from(
+            "with-kb.db",
+            {"Title a1": _extraction(), "Title a2": _extraction("Title a2")},
+        )
+        empty = self._email_from("without-kb.db", {})
+
+        self.assertEqual(len(self.events(self.tmpdir / "with-kb.db")), 2)
+        self.assertEqual(self.events(self.tmpdir / "without-kb.db"), [])
+        self.assertEqual(populated, empty)
 
 
 class SelectTest(unittest.TestCase):

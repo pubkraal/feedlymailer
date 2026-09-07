@@ -1001,17 +1001,33 @@ def _link_entities(
         )
 
 
+def _asserted_facts(extraction: extract.Extraction) -> list[events.AssertedFact]:
+    """Carry each verified claim into the ledger's shape, span and all.
+
+    `extract.verify` has already proved every span occurs in the article, so this is
+    the last place it could be dropped — and a ledger row with no span records that
+    something was believed without recording why.
+    """
+    return [
+        events.AssertedFact(
+            novelty.Fact(claim.key, claim.value, claim.numeric), claim.evidence
+        )
+        for claim in extraction.facts
+    ]
+
+
 def _asserts_anything_new(
-    con: sqlite3.Connection, event_id: int, facts: list[novelty.Fact]
+    con: sqlite3.Connection, event_id: int, facts: list[events.AssertedFact]
 ) -> bool:
     """Gate 1's verdict on the batch, asked before the entry that reports it exists.
 
     events.record_facts is still the only writer; this only asks, so the timeline
-    entry can carry the materiality the ledger is about to justify.
+    entry can carry the materiality the ledger is about to justify. Gate 1 sees the
+    bare claim: a span is provenance and no part of whether a fact is new.
     """
     in_force = events.existing_facts(con, event_id)
 
-    return any(novelty.is_novel(fact, in_force)[0] for fact in facts)
+    return any(novelty.is_novel(asserted.fact, in_force)[0] for asserted in facts)
 
 
 def _entry_evidence(extraction: extract.Extraction) -> str | None:
@@ -1096,10 +1112,7 @@ def _resolve(
         usage=usage,
         budget=budget,
     )
-    facts = [
-        novelty.Fact(claim.key, claim.value, claim.numeric)
-        for claim in extraction.facts
-    ]
+    facts = _asserted_facts(extraction)
     entry_id = events.append(
         con,
         event_id=placement.event_id,
@@ -1154,7 +1167,7 @@ def _materiality(
     con: sqlite3.Connection,
     placement: _Placement,
     extraction: extract.Extraction,
-    facts: list[novelty.Fact],
+    facts: list[events.AssertedFact],
 ) -> str:
     if placement.duplicate:
         return "duplicate"

@@ -16,6 +16,9 @@ LATER = NOW + timedelta(hours=6)
 
 _UNSET = object()
 
+SPAN = "Acme BV confirmed the breach"
+OTHER_SPAN = "Globex NV was hit in the same campaign"
+
 
 class _EventsTest(unittest.TestCase):
 
@@ -743,6 +746,208 @@ class TestFactLedger(_LedgerTest):
         )
 
 
+class TestFactEvidence(_LedgerTest):
+    """Commitment 5: the span extraction verified travels into the ledger."""
+
+    def test_a_novel_fact_records_the_span_that_proved_it(self):
+        verdicts = self._record(
+            events.AssertedFact(novelty.Fact("victim_org", "Acme BV"), SPAN)
+        )
+
+        self.assertEqual(self._fact_row(verdicts[0].fact_id)["evidence"], SPAN)
+
+    def test_a_verdict_carries_the_bare_fact_gate_one_judged(self):
+        fact = novelty.Fact("victim_org", "Acme BV")
+
+        verdicts = self._record(events.AssertedFact(fact, SPAN))
+
+        self.assertEqual(verdicts[0].fact, fact)
+
+    def test_a_fact_asserted_as_a_bare_claim_records_no_span(self):
+        verdicts = self._record(novelty.Fact("victim_org", "Acme BV"))
+
+        self.assertIsNone(self._fact_row(verdicts[0].fact_id)["evidence"])
+
+    def test_a_fact_asserted_with_no_span_records_no_span(self):
+        verdicts = self._record(
+            events.AssertedFact(novelty.Fact("victim_org", "Acme BV"))
+        )
+
+        self.assertIsNone(self._fact_row(verdicts[0].fact_id)["evidence"])
+
+    def test_a_blank_span_is_no_span_rather_than_an_empty_quotation(self):
+        for index, blank in enumerate(("", "   ", "\n\t")):
+            with self.subTest(blank=blank):
+                verdicts = self._record(
+                    events.AssertedFact(
+                        novelty.Fact("victim_org", f"Acme {index}"), blank
+                    )
+                )
+
+                self.assertIsNone(self._fact_row(verdicts[0].fact_id)["evidence"])
+
+    def test_a_span_is_stored_exactly_as_it_was_verified(self):
+        padded = "  Acme BV confirmed the breach  "
+
+        verdicts = self._record(
+            events.AssertedFact(novelty.Fact("victim_org", "Acme BV"), padded)
+        )
+
+        self.assertEqual(self._fact_row(verdicts[0].fact_id)["evidence"], padded)
+
+    def test_two_facts_on_one_event_keep_their_own_spans(self):
+        verdicts = self._record(
+            events.AssertedFact(novelty.Fact("victim_org", "Acme BV"), SPAN),
+            events.AssertedFact(novelty.Fact("victim_org", "Globex NV"), OTHER_SPAN),
+        )
+
+        self.assertEqual(
+            [self._fact_row(verdict.fact_id)["evidence"] for verdict in verdicts],
+            [SPAN, OTHER_SPAN],
+        )
+
+    def test_a_batch_may_mix_spanned_and_bare_facts(self):
+        verdicts = self._record(
+            events.AssertedFact(novelty.Fact("victim_org", "Acme BV"), SPAN),
+            novelty.Fact("victim_org", "Globex NV"),
+        )
+
+        self.assertEqual(
+            [self._fact_row(verdict.fact_id)["evidence"] for verdict in verdicts],
+            [SPAN, None],
+        )
+
+    def test_a_later_duplicate_does_not_rewrite_the_first_assertions_span(self):
+        first = self._record(
+            events.AssertedFact(novelty.Fact("victim_org", "Acme BV"), SPAN)
+        )[0]
+
+        verdicts = self._record(
+            events.AssertedFact(novelty.Fact("victim_org", "Acme BV"), OTHER_SPAN)
+        )
+
+        self.assertFalse(verdicts[0].novel)
+        self.assertEqual(self._fact_row(first.fact_id)["evidence"], SPAN)
+
+    def test_a_revived_row_keeps_the_span_of_the_assertion_that_created_it(self):
+        first = self._record(
+            events.AssertedFact(novelty.Fact("patch_status", "no_patch"), SPAN)
+        )[0]
+        self._record(novelty.Fact("patch_status", "patch_available"))
+
+        revived = self._record(
+            events.AssertedFact(novelty.Fact("patch_status", "no_patch"), OTHER_SPAN)
+        )[0]
+
+        self.assertTrue(revived.novel)
+        self.assertEqual(revived.fact_id, first.fact_id)
+        self.assertEqual(self._fact_row(first.fact_id)["evidence"], SPAN)
+
+    def test_a_refreshed_number_is_quoted_by_the_span_that_proves_it(self):
+        first = self._record(
+            events.AssertedFact(
+                novelty.Fact("affected_count", "customers", 50000.0),
+                "about 50,000 customers were affected",
+            )
+        )[0]
+        self._article("a2")
+        later = self._append(self.event_id, article_id="a2")
+
+        refreshed = self._record(
+            events.AssertedFact(
+                novelty.Fact("affected_count", "customers", 2600000.0),
+                "the total now stands at 2.6 million customers",
+            ),
+            article_id="a2",
+            entry_id=later,
+        )[0]
+
+        self.assertTrue(refreshed.novel)
+        self.assertEqual(first.fact_id, refreshed.fact_id)
+        row = self._fact_row(first.fact_id)
+        self.assertEqual(row["numeric_value"], 2600000.0)
+        self.assertEqual(
+            row["evidence"], "the total now stands at 2.6 million customers"
+        )
+        self.assertEqual(row["first_article_id"], "a2")
+        self.assertEqual(row["first_entry_id"], later)
+
+    def test_a_refreshed_number_asserted_bare_carries_no_quotation_at_all(self):
+        first = self._record(
+            events.AssertedFact(
+                novelty.Fact("affected_count", "customers", 50000.0),
+                "about 50,000 customers were affected",
+            )
+        )[0]
+        self._article("a2")
+
+        self._record(
+            novelty.Fact("affected_count", "customers", 2600000.0),
+            article_id="a2",
+            entry_id=None,
+        )
+
+        row = self._fact_row(first.fact_id)
+        self.assertEqual(row["numeric_value"], 2600000.0)
+        self.assertIsNone(row["evidence"])
+        self.assertEqual(row["first_article_id"], "a2")
+        self.assertIsNone(row["first_entry_id"])
+
+    def test_a_revival_that_changes_no_number_keeps_its_first_citation(self):
+        first = self._record(
+            events.AssertedFact(
+                novelty.Fact("affected_count", "customers", 50000.0), SPAN
+            )
+        )[0]
+        self.con.execute(
+            "UPDATE event_facts SET superseded_at = ? WHERE fact_id = ?",
+            (NOW.isoformat(), first.fact_id),
+        )
+        self.con.commit()
+        self._article("a2")
+
+        self._record(
+            events.AssertedFact(
+                novelty.Fact("affected_count", "customers", 50000.0), OTHER_SPAN
+            ),
+            article_id="a2",
+            entry_id=None,
+        )
+
+        row = self._fact_row(first.fact_id)
+        self.assertIsNone(row["superseded_at"])
+        self.assertEqual(row["evidence"], SPAN)
+        self.assertEqual(row["first_article_id"], "a1")
+        self.assertEqual(row["first_entry_id"], self.entry_id)
+
+    def test_gate_one_reaches_the_same_verdicts_with_and_without_spans(self):
+        script = [
+            novelty.Fact("patch_status", "no_patch"),
+            novelty.Fact("patch_status", "no_patch"),
+            novelty.Fact("victim_org", "Acme BV"),
+            novelty.Fact("exploitation_status", "poc_public"),
+            novelty.Fact("exploitation_status", "theoretical"),
+            novelty.Fact("record_count", "40000", 40000.0),
+            novelty.Fact("record_count", "41000", 41000.0),
+            novelty.Fact("mood", "grim"),
+        ]
+        bare = self._record(*script)
+
+        spanned = events.record_facts(
+            self.con,
+            event_id=self._create(self._article("a2")),
+            facts=[events.AssertedFact(fact, SPAN) for fact in script],
+            article_id="a2",
+            entry_id=None,
+            now=NOW,
+        )
+
+        self.assertEqual(
+            [(verdict.novel, verdict.reason) for verdict in spanned],
+            [(verdict.novel, verdict.reason) for verdict in bare],
+        )
+
+
 class TestAnyNovel(unittest.TestCase):
 
     def _verdict(self, novel):
@@ -774,6 +979,20 @@ class TestFactsInForce(_LedgerTest):
         self.assertEqual(rows[0]["title"], "A flaw")
         self.assertEqual(rows[0]["url"], "https://example.com/a1")
         self.assertEqual(rows[0]["source"], "Dark Reading")
+
+    def test_a_fact_in_force_carries_the_span_that_proved_it(self):
+        self._record(events.AssertedFact(novelty.Fact("victim_org", "Acme BV"), SPAN))
+
+        rows = events.facts_in_force(self.con, self.event_id)
+
+        self.assertEqual(rows[0]["evidence"], SPAN)
+
+    def test_a_fact_in_force_asserted_without_a_span_carries_none(self):
+        self._record(novelty.Fact("victim_org", "Acme BV"))
+
+        rows = events.facts_in_force(self.con, self.event_id)
+
+        self.assertIsNone(rows[0]["evidence"])
 
     def test_a_superseded_fact_is_not_in_the_dossier(self):
         self._record(novelty.Fact("patch_status", "no_patch"))
