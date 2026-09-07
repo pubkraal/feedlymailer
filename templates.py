@@ -33,14 +33,7 @@ def render_email(
         <tr><td style="padding:12px 32px 16px;">"""
 
         for a in items:
-            pub = ""
-            if a.get("published"):
-                try:
-                    pub = datetime.fromtimestamp(a["published"] / 1000).strftime(
-                        "%d %b %Y"
-                    )
-                except (TypeError, ValueError, OSError):
-                    pass
+            pub = _format_published(a.get("published_at"))
 
             reason_html = ""
             if a.get("reason"):
@@ -192,7 +185,8 @@ def _render_fell_through(action_items: list[dict] | None) -> str:
         return ""
 
     fell_through = [
-        item for item in action_items
+        item
+        for item in action_items
         if item.get("source_url") and item.get("source_title")
     ]
     if not fell_through:
@@ -222,6 +216,17 @@ def _render_fell_through(action_items: list[dict] | None) -> str:
             </ul>
           </div>
         </td></tr>"""
+
+
+def _format_published(published_at: str | None) -> str:
+    """Render an ISO 8601 timestamp as "01 Mar 2026", or "" if unusable."""
+    if not published_at:
+        return ""
+
+    try:
+        return datetime.fromisoformat(published_at).strftime("%d %b %Y")
+    except (TypeError, ValueError):
+        return ""
 
 
 def _esc(s: str) -> str:

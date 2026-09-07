@@ -209,11 +209,11 @@ class TestFetchRssArticles(unittest.TestCase):
 
     @patch("feeds.feedparser.parse")
     def test_published_at_is_iso_utc(self, mock_parse):
-        pub = (datetime.now(timezone.utc) - timedelta(hours=2)).replace(
-            microsecond=0
-        )
+        pub = (datetime.now(timezone.utc) - timedelta(hours=2)).replace(microsecond=0)
         mock_parse.return_value = _make_feed(
-            entries=[_make_entry(published="whatever", published_parsed=pub.timetuple())]
+            entries=[
+                _make_entry(published="whatever", published_parsed=pub.timetuple())
+            ]
         )
 
         cfg = self._cfg(categories={"Tech": ["https://t.com/feed"]})
@@ -231,9 +231,7 @@ class TestFetchRssArticles(unittest.TestCase):
         cfg = self._cfg(categories={"Tech": ["https://t.com/feed"]})
         articles = fetch_rss_articles(cfg)
 
-        self.assertEqual(
-            articles[0]["published_raw"], "Sun, 01 Mar 2026 14:30:00 GMT"
-        )
+        self.assertEqual(articles[0]["published_raw"], "Sun, 01 Mar 2026 14:30:00 GMT")
 
     @patch("feeds.feedparser.parse")
     def test_published_at_is_none_without_parsed_date(self, mock_parse):

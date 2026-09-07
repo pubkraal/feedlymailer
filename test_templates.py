@@ -13,7 +13,7 @@ def _article(
     category="Security",
     summary="Article summary.",
     reason="Relevant reason.",
-    published="",
+    published_at=None,
 ):
     return {
         "id": id,
@@ -23,8 +23,26 @@ def _article(
         "category": category,
         "summary": summary,
         "reason": reason,
-        "published": published,
+        "published_at": published_at,
     }
+
+
+class TestPublicationDate(unittest.TestCase):
+
+    def test_renders_publication_date_from_iso_timestamp(self):
+        html = render_email([_article(published_at="2026-03-01T14:30:00+00:00")], {})
+
+        self.assertIn("01 Mar 2026", html)
+
+    def test_omits_date_when_absent(self):
+        html = render_email([_article(published_at=None)], {})
+
+        self.assertNotIn("&middot;", html)
+
+    def test_omits_date_when_unparseable(self):
+        html = render_email([_article(published_at="not a timestamp")], {})
+
+        self.assertNotIn("&middot;", html)
 
 
 class TestRenderEmailActionItems(unittest.TestCase):
@@ -32,7 +50,11 @@ class TestRenderEmailActionItems(unittest.TestCase):
     def test_action_items_section_rendered(self):
         articles = [_article()]
         action_items = [
-            {"action": "Patch your VPN appliances immediately.", "source_url": None, "source_title": None},
+            {
+                "action": "Patch your VPN appliances immediately.",
+                "source_url": None,
+                "source_title": None,
+            },
         ]
 
         html = render_email(articles, {}, action_items=action_items)
@@ -76,7 +98,11 @@ class TestRenderEmailFellThrough(unittest.TestCase):
     def test_fell_through_section_from_action_items_with_sources(self):
         articles = [_article()]
         action_items = [
-            {"action": "Action without source.", "source_url": None, "source_title": None},
+            {
+                "action": "Action without source.",
+                "source_url": None,
+                "source_title": None,
+            },
             {
                 "action": "Action with source.",
                 "source_url": "https://example.com/fell",
@@ -130,7 +156,11 @@ class TestRenderEmailBackwardCompatibility(unittest.TestCase):
     def test_escapes_action_text(self):
         articles = [_article()]
         action_items = [
-            {"action": "Check <script>alert('xss')</script> configs.", "source_url": None, "source_title": None},
+            {
+                "action": "Check <script>alert('xss')</script> configs.",
+                "source_url": None,
+                "source_title": None,
+            },
         ]
 
         html = render_email(articles, {}, action_items=action_items)
