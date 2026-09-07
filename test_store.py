@@ -7,11 +7,12 @@ import sqlite3
 import tempfile
 import unittest
 import warnings
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
 from unittest import mock
 
 import naming
 import scoring
+import stats
 import store
 
 _LEGACY_SEEN_DDL = """
@@ -472,11 +473,31 @@ class TestDailyMetricsSeed(_StoreTest):
         self.assertEqual(
             [tuple(row) for row in rows],
             [
+                ("2026-03-05", "*", 3),
                 ("2026-03-05", "Legal", 1),
                 ("2026-03-05", "Security", 2),
+                ("2026-03-06", "*", 1),
                 ("2026-03-06", "Security", 1),
             ],
         )
+
+    def test_the_seeded_history_is_visible_to_the_default_baseline(self):
+        con = self._migrated_legacy_db(
+            sent=[
+                _sent_row(
+                    article_id=f"a{offset}",
+                    category="Security",
+                    sent_at=f"2026-03-{offset:02d}T09:00:00+00:00",
+                )
+                for offset in range(1, 15)
+            ]
+        )
+
+        samples = stats.history(
+            con, "articles_relevant", day=date(2026, 3, 15), days=28
+        )
+
+        self.assertEqual(samples, [1.0] * 14)
 
     def test_a_resend_is_not_counted_twice_in_a_day(self):
         con = self._migrated_legacy_db(

@@ -880,7 +880,21 @@ def _generic_names(cfg: dict) -> frozenset[str]:
     return frozenset(_kb(cfg).get("generic_vendors") or ())
 
 
-def _rel_type(entity: extract.ExtractedEntity) -> str:
+def _rel_type(entity: extract.ExtractedEntity) -> str | None:
+    """The edge this mention justifies, or None when it justifies none.
+
+    Every rel_type the schema allows between an event and an entity asserts that
+    the event acts on it — affects, involves, is attributed to, victimises — and a
+    vendor an analysis piece recalled in passing is none of those. Writing the edge
+    anyway made "reminiscent of the Fortinet SSL-VPN bug" enough to ground a
+    FortiGate action on an Ivanti event, because `actions._linked_entity_ids` reads
+    edges and the mention's role never reached it. The mention itself is not lost:
+    `article_entities` keeps it, and a fact that names the entity carries its
+    identity into the ledger.
+    """
+    if entity.role not in IDENTITY_ROLES:
+        return None
+
     if entity.role == "victim":
         return VICTIM_RELATIONSHIP
 
@@ -991,29 +1005,149 @@ def _link_entities(
     con: sqlite3.Connection, *, event_id: int, resolved, now: datetime
 ) -> None:
     for entity, entity_id in resolved:
+        rel_type = _rel_type(entity)
+
+        if rel_type is None:
+            log.info(
+                "Not linking %r to event %s: role %r asserts nothing about it",
+                entity.name,
+                event_id,
+                entity.role,
+            )
+
+            continue
+
         entities.upsert_relationship(
             con,
             src_id=event_id,
             dst_id=entity_id,
-            rel_type=_rel_type(entity),
+            rel_type=rel_type,
             now=now,
             evidence=entity.evidence,
         )
 
 
-def _asserted_facts(extraction: extract.Extraction) -> list[events.AssertedFact]:
-    """Carry each verified claim into the ledger's shape, span and all.
+@dataclass(frozen=True)
+class _Named:
+    """One entity of this article, under the canonical name a fact value takes."""
+
+    entity_id: int
+    canonical_name: str
+
+
+def _alias_keys(con: sqlite3.Connection, entity_id: int) -> list[str]:
+    ids = store.merged_entity_ids(con, entity_id)
+    rows = con.execute(
+        "SELECT alias_norm FROM entity_aliases"
+        f" WHERE entity_id IN ({', '.join('?' * len(ids))})"  # nosec B608
+        " AND status = 'confirmed'",
+        ids,
+    ).fetchall()
+
+    return [row["alias_norm"] for row in rows]
+
+
+def _identity_keys(
+    con: sqlite3.Connection, entity: extract.ExtractedEntity, row: dict
+) -> set[str]:
+    """Every normalised name this entity answers to for the length of one article.
+
+    The name this article used counts alongside the canonical one: a product stored
+    as "Fortinet FortiOS" is what an article saying "FortiOS" just resolved to, so a
+    fact value saying "FortiOS" names it too. Only *confirmed* aliases are read —
+    a provisional alias asserts nothing the resolution ladder honours either.
+    """
+    return {
+        naming.name_norm(entity.name),
+        naming.name_norm(row["canonical_name"]),
+        *_alias_keys(con, row["entity_id"]),
+    }
+
+
+def _entity_slots(con: sqlite3.Connection, resolved):
+    """Each (entity type, normalised name) slot one of this article's entities fills."""
+    for entity, entity_id in resolved:
+        row = entities.entity_row(con, entity_id)
+        named = _Named(row["entity_id"], row["canonical_name"])
+
+        for key in _identity_keys(con, entity, row):
+            yield (row["entity_type"], key), named
+
+
+def _fact_entity_index(
+    con: sqlite3.Connection, resolved
+) -> dict[tuple[str, str], _Named]:
+    """Index this article's own entities by type and normalised name.
+
+    Only this article's entities are in it. A fact value is looser than a mention —
+    "more than six million customers of the telecom provider" is a value, not a name
+    — so a value that misses stays free text and mints nothing: an entity minted from
+    fact text would be junk that then acts as a merge magnet.
+
+    A key two of the article's entities answer to is dropped rather than resolved to
+    one of them. The ladder refuses to create that state, but a database repaired by
+    hand can hold it, and picking either would be a coin-flip merge (commitment 3).
+    """
+    index: dict[tuple[str, str], _Named] = {}
+    contested = set()
+
+    for slot, named in _entity_slots(con, resolved):
+        if index.get(slot, named).entity_id != named.entity_id:
+            contested.add(slot)
+
+        index[slot] = named
+
+    for slot in contested:
+        log.warning(
+            "Name %r is claimed by two %ss; linking no fact to either", slot[1], slot[0]
+        )
+        index.pop(slot)
+
+    return index
+
+
+def _asserted_fact(
+    claim: extract.ExtractedFact, index: dict[tuple[str, str], _Named]
+) -> events.AssertedFact:
+    """One claim in the ledger's shape, carrying the entity its value names.
+
+    A hit rewrites the value to the entity's canonical name, which is what makes
+    UNIQUE(event_id, fact_key, fact_value) and Gate 1's set difference work on
+    identity rather than spelling — with no change to novelty.py, which stays a pure
+    comparison over strings. The article's own wording is not lost: the span beside
+    the row still quotes it verbatim.
+
+    A key naming no entity answers None to `entity_type_of`, and no slot in the index
+    carries a None type, so such a claim misses without needing a guard of its own.
+    """
+    found = index.get(
+        (extract.entity_type_of(claim.key), naming.name_norm(claim.value))
+    )
+
+    if found is None:
+        return events.AssertedFact(
+            novelty.Fact(claim.key, claim.value, claim.numeric), claim.evidence
+        )
+
+    return events.AssertedFact(
+        novelty.Fact(claim.key, found.canonical_name, claim.numeric),
+        claim.evidence,
+        entity_id=found.entity_id,
+    )
+
+
+def _asserted_facts(
+    con: sqlite3.Connection, extraction: extract.Extraction, resolved
+) -> list[events.AssertedFact]:
+    """Carry each verified claim into the ledger's shape, span, identity and all.
 
     `extract.verify` has already proved every span occurs in the article, so this is
     the last place it could be dropped — and a ledger row with no span records that
     something was believed without recording why.
     """
-    return [
-        events.AssertedFact(
-            novelty.Fact(claim.key, claim.value, claim.numeric), claim.evidence
-        )
-        for claim in extraction.facts
-    ]
+    index = _fact_entity_index(con, resolved)
+
+    return [_asserted_fact(claim, index) for claim in extraction.facts]
 
 
 def _asserts_anything_new(
@@ -1112,7 +1246,7 @@ def _resolve(
         usage=usage,
         budget=budget,
     )
-    facts = _asserted_facts(extraction)
+    facts = _asserted_facts(con, extraction, resolved)
     entry_id = events.append(
         con,
         event_id=placement.event_id,

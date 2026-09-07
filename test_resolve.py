@@ -1574,6 +1574,54 @@ class TestWhatResolutionWrites(_ResolveTest):
             ["event_affects_vendor", "event_involves_vuln", "event_victim"],
         )
 
+    def test_a_vendor_named_only_in_passing_is_not_linked_to_the_event(self):
+        extraction = _extraction(
+            entities=[
+                _entity(name="Ivanti", entity_type="vendor", role="affected"),
+                _entity(
+                    name="Fortinet",
+                    entity_type="vendor",
+                    role="mentioned",
+                    mention_text="Fortinet",
+                    evidence="reminiscent of the Fortinet SSL-VPN bug",
+                ),
+            ]
+        )
+
+        event_id = self._resolve(_Client(), extraction=extraction)
+
+        linked = self._rows(
+            "SELECT n.canonical_name FROM relationships r"
+            " JOIN entities n ON n.entity_id = r.dst_id WHERE r.src_id = ?",
+            event_id,
+        )
+        self.assertEqual([row["canonical_name"] for row in linked], ["Ivanti"])
+
+    def test_a_passing_mention_is_still_recorded_on_the_article(self):
+        extraction = _extraction(
+            entities=[
+                _entity(name="Ivanti", entity_type="vendor", role="affected"),
+                _entity(
+                    name="Fortinet",
+                    entity_type="vendor",
+                    role="mentioned",
+                    mention_text="Fortinet",
+                    evidence="reminiscent of the Fortinet SSL-VPN bug",
+                ),
+            ]
+        )
+
+        self._resolve(_Client(), extraction=extraction)
+
+        rows = self._rows(
+            "SELECT e.canonical_name, ae.role FROM article_entities ae"
+            " JOIN entities e ON e.entity_id = ae.entity_id ORDER BY e.entity_id"
+        )
+        self.assertEqual(
+            [(row["canonical_name"], row["role"]) for row in rows],
+            [("Ivanti", "affected"), ("Fortinet", "mentioned")],
+        )
+
     def test_a_product_is_qualified_by_the_articles_only_vendor(self):
         extraction = _extraction(
             entities=[
@@ -1998,6 +2046,467 @@ class TestRunningABatch(_ResolveTest):
         self._run(_Client(_extraction()), [self._article("a0")], usage=usage)
 
         self.assertEqual(usage.total.calls, 1)
+
+
+class TestFactsCarryEntityIdentity(_ResolveTest):
+    """A fact value that names an entity is stored as that entity, not as free text.
+
+    The live run of 2026-09-07 recorded "Google" and "Google Cloud" as two affected
+    vendors and "Progress" and "Progress Software" as two advisory issuers, because
+    `event_facts.entity_id` was never written and Gate 1's set difference dedupes on
+    text. Identity is resolved here, where the article's entities already are.
+    """
+
+    def _ledger(self):
+        rows = self._rows(
+            "SELECT fact_key, fact_value, entity_id FROM event_facts ORDER BY fact_id"
+        )
+
+        return [(row["fact_key"], row["fact_value"], row["entity_id"]) for row in rows]
+
+    def _entity_id(self, name):
+        return self._rows(
+            "SELECT entity_id FROM entities WHERE canonical_name = ?", name
+        )[0]["entity_id"]
+
+    def _named(self, name, entity_type, *, role="affected", article_id="a1"):
+        span = f"{name} was named in the advisory."
+
+        return {
+            "article": self._article(article_id, snippet=span),
+            "entity": _entity(
+                name=name,
+                entity_type=entity_type,
+                role=role,
+                mention_text=name,
+                evidence=span,
+            ),
+            "span": span,
+        }
+
+    def test_a_value_naming_an_entity_of_this_article_carries_its_id(self):
+        cases = (
+            ("affected_vendor", "Fortinet", "vendor", "affected"),
+            ("affected_product", "FortiOS", "product", "affected"),
+            ("victim_org", "Acme BV", "vendor", "victim"),
+            ("advisory_issuer", "CISA", "vendor", "advisory_issuer"),
+            ("confirmed_by", "Nationaal Cyber Security Centrum", "vendor", "subject"),
+            ("attribution", "Volt Typhoon", "actor", "attributed_actor"),
+        )
+
+        for index, (key, value, entity_type, role) in enumerate(cases):
+            built = self._named(value, entity_type, role=role, article_id=f"a{index}")
+            self._resolve(
+                _Client(),
+                article=built["article"],
+                extraction=_extraction(
+                    entities=[built["entity"]],
+                    facts=[_fact(key=key, value=value, evidence=built["span"])],
+                ),
+            )
+
+        self.assertEqual(
+            self._ledger(),
+            [(key, value, self._entity_id(value)) for key, value, _, _ in cases],
+        )
+
+    def test_a_value_that_names_no_entity_is_never_linked(self):
+        built = self._named("Fortinet", "vendor")
+        extraction = _extraction(
+            entities=[built["entity"]],
+            facts=[
+                _fact(
+                    key="patch_status", value="patch_available", evidence=built["span"]
+                ),
+                _fact(key="regulator_action", value="Fortinet", evidence=built["span"]),
+                _fact(
+                    key="cvss_base", value="9.8", numeric=9.8, evidence=built["span"]
+                ),
+                _fact(
+                    key="record_count",
+                    value="40000",
+                    numeric=40000.0,
+                    evidence=built["span"],
+                ),
+            ],
+        )
+
+        self._resolve(_Client(), article=built["article"], extraction=extraction)
+
+        self.assertEqual(
+            [entity_id for _, _, entity_id in self._ledger()], [None, None, None, None]
+        )
+
+    def test_a_value_naming_an_entity_of_another_article_is_not_linked(self):
+        first = self._named("Fortinet", "vendor", article_id="a1")
+        self._resolve(
+            _Client(),
+            article=first["article"],
+            extraction=_extraction(entities=[first["entity"]], facts=[]),
+        )
+        later = self._article("a2", snippet="The advisory named nobody in particular.")
+
+        self._resolve(
+            _Client(),
+            article=later,
+            extraction=_extraction(
+                entities=[],
+                facts=[
+                    _fact(
+                        key="affected_vendor",
+                        value="Fortinet",
+                        evidence="The advisory named nobody in particular.",
+                    )
+                ],
+            ),
+        )
+
+        self.assertEqual(self._ledger(), [("affected_vendor", "Fortinet", None)])
+
+    def test_a_value_matching_a_confirmed_alias_carries_that_entitys_id(self):
+        vendor = self._entity("Progress Software", "vendor")
+        entities.add_alias(
+            self.con,
+            entity_id=vendor,
+            alias="Progress",
+            provenance="manual",
+            now=NOW,
+            status="confirmed",
+        )
+        built = self._named("Progress Software", "vendor")
+        extraction = _extraction(
+            entities=[built["entity"]],
+            facts=[
+                _fact(key="advisory_issuer", value="Progress", evidence=built["span"])
+            ],
+        )
+
+        self._resolve(_Client(), article=built["article"], extraction=extraction)
+
+        self.assertEqual(
+            self._ledger(), [("advisory_issuer", "Progress Software", vendor)]
+        )
+
+    def test_a_value_spelling_the_canonical_name_is_linked_to_it(self):
+        """The live run's other pair: the article said "Progress", the fact said more."""
+        vendor = self._entity("Progress Software", "vendor")
+        entities.add_alias(
+            self.con,
+            entity_id=vendor,
+            alias="Progress",
+            provenance="manual",
+            now=NOW,
+            status="confirmed",
+        )
+        built = self._named("Progress", "vendor")
+        extraction = _extraction(
+            entities=[built["entity"]],
+            facts=[
+                _fact(
+                    key="advisory_issuer",
+                    value="Progress Software",
+                    evidence=built["span"],
+                )
+            ],
+        )
+
+        self._resolve(_Client(), article=built["article"], extraction=extraction)
+
+        self.assertEqual(
+            self._ledger(), [("advisory_issuer", "Progress Software", vendor)]
+        )
+
+    def test_a_value_matching_a_provisional_alias_is_not_linked(self):
+        vendor = self._entity("Progress Software", "vendor")
+        entities.add_alias(
+            self.con,
+            entity_id=vendor,
+            alias="Progress",
+            provenance="llm",
+            now=NOW,
+        )
+        built = self._named("Progress Software", "vendor")
+        extraction = _extraction(
+            entities=[built["entity"]],
+            facts=[
+                _fact(key="advisory_issuer", value="Progress", evidence=built["span"])
+            ],
+        )
+
+        self._resolve(_Client(), article=built["article"], extraction=extraction)
+
+        self.assertEqual(self._ledger(), [("advisory_issuer", "Progress", None)])
+
+    def test_a_linked_value_is_rewritten_to_the_entitys_canonical_name(self):
+        vendor = self._entity("Fortinet, Inc.", "vendor")
+        built = self._named("Fortinet", "vendor")
+        extraction = _extraction(
+            entities=[built["entity"]],
+            facts=[
+                _fact(key="affected_vendor", value="Fortinet", evidence=built["span"])
+            ],
+        )
+
+        self._resolve(_Client(), article=built["article"], extraction=extraction)
+
+        self.assertEqual(
+            self._ledger(), [("affected_vendor", "Fortinet, Inc.", vendor)]
+        )
+
+    def test_the_article_wording_of_a_rewritten_value_survives_as_its_span(self):
+        self._entity("Fortinet, Inc.", "vendor")
+        built = self._named("Fortinet", "vendor")
+        extraction = _extraction(
+            entities=[built["entity"]],
+            facts=[
+                _fact(key="affected_vendor", value="Fortinet", evidence=built["span"])
+            ],
+        )
+
+        self._resolve(_Client(), article=built["article"], extraction=extraction)
+
+        stored = self._rows("SELECT evidence FROM event_facts")[0]
+
+        self.assertEqual(stored["evidence"], built["span"])
+
+    def test_a_value_matching_the_name_this_article_used_is_linked(self):
+        vendor = self._entity("Fortinet", "vendor")
+        product = self._entity("Fortinet FortiOS", "product")
+        self.con.execute(
+            "UPDATE products SET vendor_id = ? WHERE entity_id = ?", (vendor, product)
+        )
+        self.con.commit()
+        span = "FortiOS was named in the advisory."
+        article = self._article("a1", snippet=span)
+        extraction = _extraction(
+            entities=[
+                _entity(
+                    name="FortiOS",
+                    entity_type="product",
+                    role="affected",
+                    mention_text="FortiOS",
+                    evidence=span,
+                )
+            ],
+            facts=[_fact(key="affected_product", value="FortiOS", evidence=span)],
+        )
+
+        self._resolve(_Client(), article=article, extraction=extraction)
+
+        self.assertEqual(
+            self._ledger(), [("affected_product", "Fortinet FortiOS", product)]
+        )
+
+    def test_a_value_of_the_wrong_type_for_its_key_is_not_linked(self):
+        built = self._named("Fortinet", "vendor")
+        extraction = _extraction(
+            entities=[built["entity"]],
+            facts=[
+                _fact(key="affected_product", value="Fortinet", evidence=built["span"])
+            ],
+        )
+
+        self._resolve(_Client(), article=built["article"], extraction=extraction)
+
+        self.assertEqual(self._ledger(), [("affected_product", "Fortinet", None)])
+
+    def test_a_value_no_entity_answers_to_keeps_its_own_words_and_no_id(self):
+        built = self._named("Fortinet", "vendor")
+        extraction = _extraction(
+            entities=[built["entity"]],
+            facts=[
+                _fact(
+                    key="victim_org",
+                    value="more than six million customers of the telecom provider",
+                    evidence=built["span"],
+                )
+            ],
+        )
+
+        self._resolve(_Client(), article=built["article"], extraction=extraction)
+
+        self.assertEqual(
+            self._ledger(),
+            [
+                (
+                    "victim_org",
+                    "more than six million customers of the telecom provider",
+                    None,
+                )
+            ],
+        )
+
+    def test_a_value_no_entity_answers_to_mints_no_entity(self):
+        built = self._named("Fortinet", "vendor")
+        extraction = _extraction(
+            entities=[built["entity"]],
+            facts=[
+                _fact(
+                    key="victim_org",
+                    value="more than six million customers",
+                    evidence=built["span"],
+                )
+            ],
+        )
+
+        self._resolve(_Client(), article=built["article"], extraction=extraction)
+
+        vendors = self._rows(
+            "SELECT canonical_name FROM entities WHERE entity_type = 'vendor'"
+        )
+
+        self.assertEqual([row["canonical_name"] for row in vendors], ["Fortinet"])
+
+    def test_the_google_and_google_cloud_spellings_collapse_to_one_ledger_row(self):
+        """Regression, live run 2026-09-07: two spellings, two affected vendors."""
+        google = self._entity("Google", "vendor")
+        entities.add_alias(
+            self.con,
+            entity_id=google,
+            alias="Google Cloud",
+            provenance="manual",
+            now=NOW,
+            status="confirmed",
+        )
+        built = self._named("Google", "vendor")
+        extraction = _extraction(
+            entities=[built["entity"]],
+            facts=[
+                _fact(key="affected_vendor", value="Google", evidence=built["span"]),
+                _fact(
+                    key="affected_vendor", value="Google Cloud", evidence=built["span"]
+                ),
+            ],
+        )
+
+        self._resolve(_Client(), article=built["article"], extraction=extraction)
+
+        self.assertEqual(self._ledger(), [("affected_vendor", "Google", google)])
+
+    def test_a_key_two_entities_answer_to_is_linked_to_neither(self):
+        first = self._entity("Progress Software", "vendor")
+        second = self._entity("Progress Residential", "vendor")
+        stamp = NOW.isoformat()
+
+        for entity_id in (first, second):
+            self.con.execute(
+                "INSERT INTO entity_aliases (entity_id, alias, alias_norm, provenance,"
+                " status, created_at, confirmed_at) VALUES (?, 'Progress', 'progress',"
+                " 'manual', 'confirmed', ?, ?)",
+                (entity_id, stamp, stamp),
+            )
+
+        self.con.commit()
+        span = "Progress Software and Progress Residential were both named."
+        article = self._article("a1", snippet=span)
+        extraction = _extraction(
+            entities=[
+                _entity(
+                    name="Progress Software",
+                    entity_type="vendor",
+                    mention_text="Progress Software",
+                    evidence=span,
+                ),
+                _entity(
+                    name="Progress Residential",
+                    entity_type="vendor",
+                    mention_text="Progress Residential",
+                    evidence=span,
+                ),
+            ],
+            facts=[_fact(key="advisory_issuer", value="Progress", evidence=span)],
+        )
+
+        self._resolve(_Client(), article=article, extraction=extraction)
+
+        self.assertEqual(self._ledger(), [("advisory_issuer", "Progress", None)])
+
+    def test_an_alias_of_an_absorbed_entity_still_names_the_survivor(self):
+        absorbed = self._entity("Progress", "vendor")
+        survivor = self._entity("Progress Software", "vendor")
+        entities.add_alias(
+            self.con,
+            entity_id=absorbed,
+            alias="Progress Sitefinity",
+            provenance="manual",
+            now=NOW,
+            status="confirmed",
+        )
+        self._merge(absorbed, survivor)
+        built = self._named("Progress Software", "vendor")
+        extraction = _extraction(
+            entities=[built["entity"]],
+            facts=[
+                _fact(
+                    key="advisory_issuer",
+                    value="Progress Sitefinity",
+                    evidence=built["span"],
+                )
+            ],
+        )
+
+        self._resolve(_Client(), article=built["article"], extraction=extraction)
+
+        self.assertEqual(
+            self._ledger(), [("advisory_issuer", "Progress Software", survivor)]
+        )
+
+    def test_a_fact_linked_before_a_merge_grounds_the_surviving_entity(self):
+        built = self._named("Fortinet", "vendor")
+        extraction = _extraction(
+            entities=[built["entity"]],
+            facts=[
+                _fact(key="affected_vendor", value="Fortinet", evidence=built["span"])
+            ],
+        )
+
+        event_id = self._resolve(
+            _Client(), article=built["article"], extraction=extraction
+        )
+        absorbed = self._entity_id("Fortinet")
+        survivor = self._entity("Fortinet Security", "vendor")
+        self._merge(absorbed, survivor)
+
+        self.assertEqual(events.fact_entity_ids(self.con, event_id), {survivor})
+
+    def test_an_entity_id_does_not_change_what_gate_one_judges_new(self):
+        vuln = _entity(
+            name="CVE-2026-1111",
+            entity_type="vulnerability",
+            role="subject",
+            mention_text="CVE-2026-1111",
+            evidence="CVE-2026-1111 affects Fortinet devices.",
+        )
+        span = "CVE-2026-1111 affects Fortinet devices."
+        linked = _extraction(
+            entities=[
+                vuln,
+                _entity(
+                    name="Fortinet",
+                    entity_type="vendor",
+                    mention_text="Fortinet",
+                    evidence=span,
+                ),
+            ],
+            facts=[_fact(key="affected_vendor", value="Fortinet", evidence=span)],
+        )
+        bare = _extraction(
+            entities=[vuln],
+            facts=[_fact(key="affected_vendor", value="Fortinet", evidence=span)],
+        )
+
+        first = self._resolve(
+            _Client(), article=self._article("a1", snippet=span), extraction=linked
+        )
+        second = self._resolve(
+            _Client(), article=self._article("a2", snippet=span), extraction=bare
+        )
+
+        self.assertEqual(second, first)
+        self.assertEqual(
+            self._ledger(),
+            [("affected_vendor", "Fortinet", self._entity_id("Fortinet"))],
+        )
 
 
 if __name__ == "__main__":

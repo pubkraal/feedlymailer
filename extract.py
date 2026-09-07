@@ -97,6 +97,38 @@ FACT_KEYS = (
     *novelty.MAGNITUDE_KEYS,
 )
 
+# The entity type each entity-valued fact key would resolve as. A vendor and a
+# victim organisation are the same shape — a named company — so victim_org resolves
+# as a vendor rather than gaining a type of its own; the reader needs "is this the
+# company we buy from", and the role that distinguishes victim from supplier is
+# already carried by the relationship, not by the entity. advisory_issuer and
+# confirmed_by name organisations too (CISA, Fortinet, a national CERT), so they take
+# the same type. attribution names a threat actor, and affected_product a product.
+_ENTITY_TYPE_BY_FACT_KEY = {
+    "affected_vendor": "vendor",
+    "affected_product": "product",
+    "victim_org": "vendor",
+    "advisory_issuer": "vendor",
+    "confirmed_by": "vendor",
+    "attribution": "actor",
+}
+
+ENTITY_VALUED_FACT_KEYS = frozenset(_ENTITY_TYPE_BY_FACT_KEY)
+
+
+def entity_type_of(fact_key: str) -> str | None:
+    """The entity type a fact key's value names, or None when it names no entity.
+
+    Only a key whose value is a name may be linked to the entity graph. A status
+    (exploitation_status, patch_status), a score (cvss_base), a count
+    (novelty.MAGNITUDE_KEYS) and regulator_action all describe the event rather than
+    naming a party to it, so they answer None and are never linked: minting an entity
+    from "more than six million customers" would fill the graph with junk that then
+    acts as a merge magnet.
+    """
+    return _ENTITY_TYPE_BY_FACT_KEY.get(fact_key)
+
+
 ALWAYS_MATERIAL = frozenset(
     {
         "initial_report",

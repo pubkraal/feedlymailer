@@ -56,8 +56,8 @@ class TestActionDeltaCreated(unittest.TestCase):
     def test_action_only_in_before_is_ignored(self):
         self.assertEqual(action_delta([_action(action_id=7)], [], NOW), [])
 
-    def test_a_new_action_is_created_whatever_state_it_arrives_in(self):
-        for state in ("snoozed", "superseded", "completed", "expired", "dismissed"):
+    def test_a_new_action_that_is_live_is_created_whatever_live_means(self):
+        for state in ("open", "snoozed"):
             with self.subTest(state=state):
                 arrival = _action(
                     action_id=7,
@@ -71,6 +71,18 @@ class TestActionDeltaCreated(unittest.TestCase):
                 self.assertEqual(
                     [(c.action_id, c.kind) for c in changes], [(7, "created")]
                 )
+
+    def test_an_action_nobody_ever_saw_live_is_no_change_at_all(self):
+        for state in ("superseded", "completed", "expired", "dismissed"):
+            with self.subTest(state=state):
+                arrival = _action(
+                    action_id=7,
+                    state=state,
+                    superseded_by=11,
+                    next_surface_at=NOW,
+                )
+
+                self.assertEqual(action_delta([], [arrival], NOW), [])
 
     def test_changes_are_sorted_by_action_id(self):
         after = [_action(action_id=9), _action(action_id=2), _action(action_id=5)]
@@ -383,13 +395,33 @@ class TestNextCheckpoint(unittest.TestCase):
 
                 self.assertIsNone(next_checkpoint(action, NOW))
 
-    def test_checkpoint_does_not_depend_on_the_current_time(self):
+    def test_a_late_first_emission_is_never_already_overdue(self):
         action = _action(emit_count=1, created_at=NOW)
 
-        self.assertEqual(
-            next_checkpoint(action, NOW + timedelta(days=365)),
-            next_checkpoint(action, NOW - timedelta(days=365)),
+        checkpoint = next_checkpoint(action, NOW + timedelta(days=30))
+
+        self.assertEqual(checkpoint, NOW + timedelta(days=33))
+
+    def test_a_late_second_emission_keeps_the_week_it_is_owed(self):
+        action = _action(emit_count=2, created_at=NOW)
+
+        checkpoint = next_checkpoint(action, NOW + timedelta(days=30))
+
+        self.assertEqual(checkpoint, NOW + timedelta(days=37))
+
+    def test_an_action_emitted_late_does_not_age_the_next_day(self):
+        action = _action(emit_count=1, created_at=NOW)
+        late = NOW + timedelta(days=8)
+        emitted = _action(
+            emit_count=1,
+            created_at=NOW,
+            last_emitted_at=late,
+            next_surface_at=next_checkpoint(action, late),
         )
+
+        changes = action_delta([emitted], [emitted], late + timedelta(days=1))
+
+        self.assertEqual(changes, [])
 
 
 if __name__ == "__main__":

@@ -182,6 +182,72 @@ class VocabularyTest(unittest.TestCase):
         )
 
 
+class EntityValuedFactKeysTest(unittest.TestCase):
+    """A fact key that names something the entity graph can hold, and what type."""
+
+    def test_the_entity_valued_keys_are_the_six_that_name_an_organisation_or_actor(
+        self,
+    ):
+        self.assertEqual(
+            extract.ENTITY_VALUED_FACT_KEYS,
+            frozenset(
+                {
+                    "affected_vendor",
+                    "affected_product",
+                    "victim_org",
+                    "advisory_issuer",
+                    "confirmed_by",
+                    "attribution",
+                }
+            ),
+        )
+
+    def test_every_entity_valued_key_is_a_fact_key_the_model_may_assert(self):
+        self.assertTrue(extract.ENTITY_VALUED_FACT_KEYS <= set(extract.FACT_KEYS))
+
+    def test_each_entity_valued_key_implies_the_type_its_value_would_resolve_as(self):
+        self.assertEqual(
+            {
+                key: extract.entity_type_of(key)
+                for key in extract.ENTITY_VALUED_FACT_KEYS
+            },
+            {
+                "affected_vendor": "vendor",
+                "affected_product": "product",
+                "victim_org": "vendor",
+                "advisory_issuer": "vendor",
+                "confirmed_by": "vendor",
+                "attribution": "actor",
+            },
+        )
+
+    def test_every_implied_type_is_one_extraction_produces(self):
+        for key in extract.ENTITY_VALUED_FACT_KEYS:
+            with self.subTest(key=key):
+                self.assertIn(extract.entity_type_of(key), extract.ENTITY_TYPES)
+
+    def test_a_measurement_or_a_status_names_no_entity(self):
+        for key in (
+            "exploitation_status",
+            "patch_status",
+            "cvss_base",
+            "regulator_action",
+            *novelty.MAGNITUDE_KEYS,
+        ):
+            with self.subTest(key=key):
+                self.assertIsNone(extract.entity_type_of(key))
+
+    def test_every_fact_key_either_names_an_entity_or_does_not(self):
+        named = {
+            key for key in extract.FACT_KEYS if extract.entity_type_of(key) is not None
+        }
+
+        self.assertEqual(named, set(extract.ENTITY_VALUED_FACT_KEYS))
+
+    def test_a_key_outside_the_vocabulary_names_no_entity(self):
+        self.assertIsNone(extract.entity_type_of("vendor_mood"))
+
+
 class PatchStatusVocabularyTest(unittest.TestCase):
     """patch_status is enum-valued downstream: urgency.derive_urgency matches it exactly."""
 

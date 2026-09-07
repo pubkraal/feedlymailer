@@ -15,7 +15,7 @@ class Verdict:
     """A falsifiable statement about how today compares with its baseline."""
 
     metric: str
-    today: float
+    today: float | None
     median: float | None
     mad: float | None
     robust_z: float | None
@@ -91,6 +91,26 @@ def verdict(metric: str, today: float, history: list[float]) -> Verdict:
         robust_z=score,
         label=_label(score, sufficient=sufficient),
         sufficient=sufficient,
+    )
+
+
+def unmeasured(metric: str) -> Verdict:
+    """The verdict for a metric whose day was never counted at all.
+
+    Distinct from a day of zeros, which is a real observation. A rollup that was
+    never written is not evidence of a quiet day, and reading its absence as zero
+    once told a client the period was exceptionally quiet on the strength of a
+    counter that never ran — the same confusion `history` refuses for the trailing
+    days, and it must not come back in through today.
+    """
+    return Verdict(
+        metric=metric,
+        today=None,
+        median=None,
+        mad=None,
+        robust_z=None,
+        label=_label(None, sufficient=False),
+        sufficient=False,
     )
 
 

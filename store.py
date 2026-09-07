@@ -451,12 +451,25 @@ def _reconcile_first_seen(con: sqlite3.Connection) -> None:
 
 
 def _seed_daily_metrics(con: sqlite3.Connection, now: str) -> None:
+    """Seed the rollup from the legacy send log, aggregate row included.
+
+    The '*' row is what `stats.history` reads by default, and seeding only the
+    per-category rows left every one of those days invisible to the baseline: a
+    database with a month of history reported `insufficient_history` for a
+    fortnight, which is the one verdict that silences the comparison entirely.
+    """
     con.execute(
         "INSERT INTO daily_metrics (day, category, articles_relevant, computed_at)"
         " SELECT substr(sent_at, 1, 10), COALESCE(category, ''),"
         " COUNT(DISTINCT article_id), ? FROM sent_articles"
         " WHERE sent_at IS NOT NULL"
         " GROUP BY substr(sent_at, 1, 10), COALESCE(category, '')",
+        (now,),
+    )
+    con.execute(
+        "INSERT INTO daily_metrics (day, category, articles_relevant, computed_at)"
+        " SELECT day, '*', SUM(articles_relevant), ? FROM daily_metrics"
+        " WHERE category <> '*' GROUP BY day",
         (now,),
     )
 

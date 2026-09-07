@@ -1,9 +1,13 @@
 """Gate 2 of the digest pipeline: decide which action changes are worth emitting."""
 
 from dataclasses import dataclass
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 
 _URGENCY_RANK = {"watch": 0, "this_month": 1, "this_week": 2, "now": 3}
+_WEEK = timedelta(days=7)
+
+# The widening ladder, as the gap each emission earns: day 3, day 7, then weekly.
+_WIDTHS = {1: timedelta(days=3), 2: _WEEK}
 _CLOSED_STATES = frozenset({"completed", "expired"})
 _LIVE_STATES = frozenset({"open", "snoozed"})
 
@@ -51,6 +55,14 @@ def _classify(
     now: datetime,
 ) -> Change | None:
     if before is None:
+        # An action that was already closed the first time Gate 2 saw it never stood
+        # in front of anyone: it was created and answered inside one run — a monitor
+        # opened on an event that reached `mitigated` the same day. Reporting it as
+        # new tells the reader to do something the system has already recorded as
+        # done, which is the failure this gate exists to prevent.
+        if after.state not in _LIVE_STATES:
+            return None
+
         return Change(
             action_id=after.action_id,
             kind="created",
@@ -92,6 +104,21 @@ def _classify(
     return None
 
 
+def _utc(moment: datetime) -> datetime:
+    """Read a naive timestamp as the UTC it is, so two of them can be compared.
+
+    Every timestamp this module is handed is UTC; only whether it says so varies,
+    and it varies within one caller — actions.py stores an aware stamp and reads it
+    back aware, while the clock the caller passes in may be naive. Comparing the two
+    raised TypeError, and only on an action's second run, because the first has no
+    checkpoint to compare against.
+    """
+    if moment.tzinfo is None:
+        return moment.replace(tzinfo=timezone.utc)
+
+    return moment
+
+
 def _is_ageing(before: ActionState, after: ActionState, now: datetime) -> bool:
     if after.state != "open":
         return False
@@ -99,7 +126,10 @@ def _is_ageing(before: ActionState, after: ActionState, now: datetime) -> bool:
     if after.urgency != before.urgency:
         return False
 
-    return after.next_surface_at is not None and after.next_surface_at <= now
+    if after.next_surface_at is None:
+        return False
+
+    return _utc(after.next_surface_at) <= _utc(now)
 
 
 def should_send(changes: list[Change]) -> bool:
@@ -108,22 +138,31 @@ def should_send(changes: list[Change]) -> bool:
 
 
 def next_checkpoint(action: ActionState, now: datetime) -> datetime | None:
-    """Return when an action should re-surface on the widening ageing ladder."""
-    del now
+    """Return when an action should re-surface on the widening ageing ladder.
 
+    The first two rungs are measured from creation, which is what makes the ladder
+    widen — day 3, day 7, then weekly. `now` is what keeps it a ladder rather than a
+    fixed timetable: an action first emitted eight days after it was created would
+    otherwise be written with a rung already five days in the past, read back as due
+    on the very next run, and repeated in the brief on three consecutive days.
+    """
     if action.state not in _LIVE_STATES:
         return None
 
     if action.emit_count <= 0:
         return None
 
-    if action.emit_count == 1:
-        return action.created_at + timedelta(days=3)
+    rung = _rung(action)
+    floor = now + _WIDTHS.get(action.emit_count, _WEEK)
 
-    if action.emit_count == 2:
-        return action.created_at + timedelta(days=7)
+    return rung if _utc(rung) >= _utc(floor) else floor
+
+
+def _rung(action: ActionState) -> datetime:
+    if action.emit_count in _WIDTHS:
+        return action.created_at + _WIDTHS[action.emit_count]
 
     if action.last_emitted_at is None:
-        return action.created_at + timedelta(days=7 * (action.emit_count - 1))
+        return action.created_at + _WEEK * (action.emit_count - 1)
 
-    return action.last_emitted_at + timedelta(days=7)
+    return action.last_emitted_at + _WEEK
