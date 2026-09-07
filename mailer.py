@@ -29,7 +29,10 @@ def send_digest(cfg: dict, subject: str, html: str) -> None:
     domain = mg["domain"]
     to_raw = cfg["email"]["to"]
     recipients = to_raw if isinstance(to_raw, list) else [to_raw]
-    from_addr = cfg["email"].get("from", f"digest@{domain}")
+    # `or`, not a `.get` default: a bare `from:` line in YAML is a present key
+    # holding None, requests drops a None form field, and Mailgun refuses a
+    # message with no sender — so the default has to survive an explicit null.
+    from_addr = cfg["email"].get("from") or f"digest@{domain}"
 
     failures = []
     for recipient in recipients:

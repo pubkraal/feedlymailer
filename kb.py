@@ -23,10 +23,12 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from urllib.parse import quote
 
+import actions
 import dossier
 import entities
 import naming
 import store
+import urgency as urgencies
 
 DB_PATH = Path(__file__).parent / "state.db"
 
@@ -954,6 +956,413 @@ def _alias_reject(con: sqlite3.Connection, args) -> str:
     )
 
 
+# The states the schema allows an action, in the order a reader meets them. Written
+# out rather than imported: `actions.LIVE_STATES` is only the live half, and the
+# closed half lives in a CHECK constraint, which is not importable.
+_ACTION_STATES = (
+    "open",
+    "snoozed",
+    "superseded",
+    "completed",
+    "expired",
+    "dismissed",
+)
+
+_ANY_STATE = "all"
+
+_NOTHING = "(none)"
+
+# The decision log's scopes are closed — entity, event, alias, event_merge — and
+# none of them is "action". Migrating the schema to add one is not part of this
+# change, so a hand-closed action is logged under "entity" against the event it was
+# derived from, which is itself a row in `entities`. Deliberate, not sloppy: the
+# alternative was either a migration nobody asked for or no audit row at all, and
+# the second would break the module's one promise, that hand and machine
+# corrections share a single trail.
+_ACTION_SCOPE = "entity"
+
+# A snooze shorter than a day is a snooze that ends before the next run reads it.
+_MINIMUM_SNOOZE = 1
+
+
+def _moment(value: str) -> datetime:
+    """Read a stored stamp, taking a naive one as the UTC it was written as."""
+    parsed = datetime.fromisoformat(value)
+
+    if parsed.tzinfo is None:
+        return parsed.replace(tzinfo=timezone.utc)
+
+    return parsed
+
+
+def _queued(row: sqlite3.Row, now: datetime) -> dict:
+    return {
+        "action_id": row["action_id"],
+        "event_id": row["event_id"],
+        "event_title": row["event_title"],
+        "urgency": row["urgency"],
+        "state": row["state"],
+        "action_class": row["action_class"],
+        "age_days": (now - _moment(row["created_at"])).days,
+        "condition": row["condition"],
+        "text": row["text"],
+        "created_at": row["created_at"],
+        "next_surface_at": row["next_surface_at"],
+    }
+
+
+def _queue_order(row: dict) -> tuple:
+    """Urgency descending, then oldest first.
+
+    An action that has been `now` for a week is worse than one that became `now`
+    this morning, so age breaks the tie the other way round from every other
+    listing here. The rungs come from `urgency.URGENCY_ORDER`, so a scale that
+    grows a rung does not need this file edited too. Two actions of one urgency
+    created in the same instant are left in the id order the query asked for: this
+    is a stable sort over an ordered read, which is how `listed` does it too.
+    """
+    return (-urgencies.rank(row["urgency"]), _moment(row["created_at"]))
+
+
+def action_queue(
+    con: sqlite3.Connection,
+    *,
+    now: datetime,
+    state: str = "open",
+    urgency: str | None = None,
+    event_id: int | None = None,
+) -> list[dict]:
+    """The action queue, filtered as asked and ordered the way it would be worked.
+
+    The join is a LEFT one because `actions.event_id` is nullable, and an action
+    whose event went missing is exactly the one a reader needs to see.
+    """
+    clauses: list[str] = []
+    values: list = []
+
+    if state != _ANY_STATE:
+        clauses.append("a.state = ?")
+        values.append(state)
+
+    if urgency is not None:
+        clauses.append("a.urgency = ?")
+        values.append(urgency)
+
+    if event_id is not None:
+        ids = store.merged_entity_ids(con, event_id)
+        clauses.append(f"a.event_id IN ({', '.join('?' * len(ids))})")
+        values.extend(ids)
+
+    where = f" WHERE {' AND '.join(clauses)}" if clauses else ""
+    rows = con.execute(
+        "SELECT a.*, e.title AS event_title FROM actions a"
+        f" LEFT JOIN events e ON e.event_id = a.event_id{where}"  # nosec B608
+        " ORDER BY a.action_id",
+        values,
+    ).fetchall()
+
+    return sorted((_queued(row, now) for row in rows), key=_queue_order)
+
+
+def _event_text(row) -> str:
+    if row["event_id"] is None:
+        return "no event"
+
+    return f"event #{row['event_id']} — {row['event_title']}"
+
+
+def _queue_block(row: dict) -> str:
+    lines = [
+        f"#{row['action_id']:<5}  {row['urgency']:<11}  {row['state']:<10}"
+        f"  {'[' + row['action_class'] + ']':<11}  {row['age_days']:>4}d old"
+        f"  {_event_text(row)}",
+        f"  if  {row['condition']}",
+        f"  do  {row['text']}",
+    ]
+    wake = _wake_text(row)
+
+    if wake:
+        lines.append(wake)
+
+    return "\n".join(lines)
+
+
+def _wake_text(row: dict) -> str:
+    """When a snoozed action comes back, so a live deferral reads unlike an elapsed one.
+
+    Nothing else in the listing distinguishes a snooze with a month left to run from
+    one whose checkpoint fell due yesterday, and the state word says "snoozed" for
+    both. Only a snoozed row carries it: on every other state `next_surface_at` is
+    the ageing ladder's business and not a date the reader chose.
+    """
+    if row["state"] != "snoozed" or not row["next_surface_at"]:
+        return ""
+
+    return f"  wake  {row['next_surface_at']}"
+
+
+def render_queue(rows: list[dict], fmt: str) -> str:
+    """Render the action queue as a working list, or as JSON."""
+    if fmt == "json":
+        return json.dumps(rows, indent=2)
+
+    return "\n\n".join([*(_queue_block(row) for row in rows), f"{len(rows)} actions"])
+
+
+def _actions_list(con: sqlite3.Connection, args) -> str:
+    return render_queue(
+        action_queue(
+            con,
+            now=_now(),
+            state=args.state,
+            urgency=args.urgency,
+            event_id=args.event,
+        ),
+        args.format,
+    )
+
+
+def _action_row(con: sqlite3.Connection, action_id: int) -> sqlite3.Row:
+    row = con.execute(
+        "SELECT a.*, e.title AS event_title FROM actions a"
+        " LEFT JOIN events e ON e.event_id = a.event_id WHERE a.action_id = ?",
+        (action_id,),
+    ).fetchone()
+
+    if row is None:
+        raise _Refused(f"unknown action {action_id}")
+
+    return row
+
+
+def _emission_text(row) -> str:
+    if not row["emit_count"]:
+        return "never emitted"
+
+    return (
+        f"{row['emit_count']} times, first {row['first_emitted_at']},"
+        f" last {row['last_emitted_at']}"
+    )
+
+
+def _closed_text(row) -> str | None:
+    """How and when the lifecycle finished with this action, or nothing if it has not."""
+    if row["closed_at"] is None:
+        return None
+
+    return f"{row['closed_at']} as {row['close_reason']}"
+
+
+def render_action(row) -> str:
+    """Render one action in full, so it can be judged without opening the database.
+
+    All four parts are always shown, an absent one said out loud: a verification
+    the grounding rules dropped is a fact about the action, and a blank line where
+    it should be reads as a rendering bug rather than as the refusal it is.
+    """
+    fields = (
+        ("event", _event_text(row)),
+        ("if", row["condition"]),
+        ("do", row["text"]),
+        ("verify", row["verification"] or _NOTHING),
+        ("because", row["why"] or _NOTHING),
+        ("created", row["created_at"]),
+        ("expires", row["expires_at"]),
+        ("emitted", _emission_text(row)),
+        ("next", row["next_surface_at"] or _NOTHING),
+        ("closed", _closed_text(row)),
+    )
+    lines = [
+        f"action #{row['action_id']} — {row['action_class']},"
+        f" urgency {row['urgency']}, state {row['state']}"
+    ]
+    lines.extend(f"  {label:<10}{value}" for label, value in fields if value)
+
+    return "\n".join(lines)
+
+
+def _action_show(con: sqlite3.Connection, args) -> str:
+    return render_action(_action_row(con, args.action_id))
+
+
+def _live_action(con: sqlite3.Connection, action_id: int, verb: str) -> sqlite3.Row:
+    """The action, refusing one the lifecycle has already finished with.
+
+    Closing a closed action a second time would write an audit row asserting
+    something that did not happen, and re-snoozing an expired one would put advice
+    nobody can act on back on the ladder.
+    """
+    row = _action_row(con, action_id)
+
+    if row["state"] in actions.LIVE_STATES:
+        return row
+
+    closed = _closed_text(row)
+    note = f" (closed {closed})" if closed else ""
+
+    raise _Refused(
+        f"cannot {verb} action #{action_id}: it is already {row['state']}{note}"
+    )
+
+
+def _log_action(
+    con: sqlite3.Connection, row, *, decision: str, method: str, reasoning: str, now
+) -> int:
+    return store.log_decision(
+        con,
+        run_id=None,
+        now=now,
+        scope=_ACTION_SCOPE,
+        decision=decision,
+        method=method,
+        entity_type="event",
+        mention_text=row["text"],
+        chosen_id=row["event_id"],
+        reasoning=reasoning,
+        actor="manual",
+    )
+
+
+def _close_action(
+    con: sqlite3.Connection,
+    args,
+    *,
+    state: str,
+    noun: str,
+    default_reason: str,
+    decision: str,
+    method: str,
+    verb: str,
+) -> str:
+    now = _now()
+    row = _live_action(con, args.action_id, verb)
+    reason = args.note or default_reason
+    # The checkpoint is cleared with the state. Every reader gates on the state, so
+    # a stale `next_surface_at` changes nothing today; leaving a due date on a
+    # closed action is a resurfacing waiting for the one reader that forgets to.
+    con.execute(
+        "UPDATE actions SET state = ?, closed_at = ?, close_reason = ?,"
+        " next_surface_at = NULL WHERE action_id = ?",
+        (state, now.isoformat(), reason, args.action_id),
+    )
+    con.commit()
+    decision_id = _log_action(
+        con,
+        row,
+        decision=decision,
+        method=method,
+        reasoning=f"manual {noun} of action #{args.action_id}: {reason}",
+        now=now,
+    )
+
+    return f"{state} action #{args.action_id}: {reason}; decision #{decision_id}"
+
+
+def _action_done(con: sqlite3.Connection, args) -> str:
+    """Close an action the reader has carried out.
+
+    Logged as `match`, the nearest verb the decision vocabulary has: the reader
+    matched the advice to their own estate and acted on it. `dismiss` is the
+    opposite verdict and is logged as `reject`, so the two are told apart in the
+    audit trail by more than their wording.
+    """
+    return _close_action(
+        con,
+        args,
+        state="completed",
+        noun="completion",
+        default_reason="manual_completed",
+        decision="match",
+        method="manual_action_done",
+        verb="complete",
+    )
+
+
+def _action_dismiss(con: sqlite3.Connection, args) -> str:
+    """Close an action that never applied to this reader.
+
+    Not the same as done, and the difference is worth a state of its own: done
+    means the advice was right and is finished, dismissed means it was never about
+    us. Neither may surface again, which is why both clear the checkpoint.
+    """
+    return _close_action(
+        con,
+        args,
+        state="dismissed",
+        noun="dismissal",
+        default_reason="manual_dismissed",
+        decision="reject",
+        method="manual_action_dismiss",
+        verb="dismiss",
+    )
+
+
+def _snooze_until(now: datetime, days: int) -> datetime:
+    """When a snooze ends, refusing one that runs off the end of the calendar.
+
+    Both the timedelta and the addition raise OverflowError — for an int too large
+    for a C int and for a date past year 9999 — and neither is in `_FAILURES`, so an
+    absurd span reached the reader as a traceback and exit 1 instead of a message and
+    exit 2. `parse_since` already answers the same class of input this way.
+    """
+    try:
+        return now + timedelta(days=days)
+    except OverflowError as exc:
+        raise _Refused(
+            f"a snooze of {days} days runs past the end of the calendar;"
+            f" no date can go beyond the year {datetime.max.year}"
+        ) from exc
+
+
+def _action_snooze(con: sqlite3.Connection, args) -> str:
+    """Defer an action to a dated checkpoint, without taking it out of play.
+
+    This command is the first writer of `snoozed`, and it settles what the state
+    means, because emission and actions each read 'open' where the rest of the
+    lifecycle reads live — a snoozed action could then neither come back nor end.
+    It is live: it ages back into the brief when its checkpoint falls due, and it
+    expires on its own expiry date like any other action. A deferral says when the
+    reader wants to be asked again; it does not extend how long the advice is worth
+    giving. A snooze reaching past the expiry is therefore answered with a warning
+    rather than a refusal — "not this quarter" is a legitimate answer, and the
+    honest reply is that the action will expire unheard instead of returning.
+    """
+    if args.days < _MINIMUM_SNOOZE:
+        raise _Refused(
+            f"a snooze must be at least one day; {args.days} would surface the"
+            " action again on the next run"
+        )
+
+    now = _now()
+    row = _live_action(con, args.action_id, "snooze")
+    wake = _snooze_until(now, args.days)
+    con.execute(
+        "UPDATE actions SET state = 'snoozed', next_surface_at = ? WHERE action_id = ?",
+        (wake.isoformat(), args.action_id),
+    )
+    con.commit()
+    decision_id = _log_action(
+        con,
+        row,
+        decision="abstain",
+        method="manual_action_snooze",
+        reasoning=f"manual snooze of action #{args.action_id} for {args.days} days",
+        now=now,
+    )
+    lines = [
+        f"snoozed action #{args.action_id} until {wake.isoformat()};"
+        f" decision #{decision_id}"
+    ]
+
+    if _moment(row["expires_at"]) <= wake:
+        lines.append(
+            f"  note: it expires {row['expires_at']}, before the snooze ends, so it"
+            " will expire unheard rather than come back"
+        )
+
+    return "\n".join(lines)
+
+
 def _with_db(parser: argparse.ArgumentParser) -> argparse.ArgumentParser:
     parser.add_argument("--db", type=Path, default=DB_PATH, help="database path")
 
@@ -1028,9 +1437,9 @@ def _split_parser(subcommands) -> None:
 
 def _alias_parser(subcommands) -> None:
     alias = subcommands.add_parser("alias", help="inspect and correct aliases")
-    actions = alias.add_subparsers(dest="alias_command", required=True)
+    commands = alias.add_subparsers(dest="alias_command", required=True)
 
-    add = _with_db(actions.add_parser("add", help="attach an alias to an entity"))
+    add = _with_db(commands.add_parser("add", help="attach an alias to an entity"))
     add.add_argument("ref")
     add.add_argument("alias")
     add.add_argument(
@@ -1042,18 +1451,93 @@ def _alias_parser(subcommands) -> None:
         )
     )
 
-    listing = _with_db(actions.add_parser("list", help="list an entity's aliases"))
+    listing = _with_db(commands.add_parser("list", help="list an entity's aliases"))
     listing.add_argument("ref")
     listing.add_argument("--format", choices=("text", "json"), default="text")
     listing.set_defaults(
         handler=lambda args: _run(args, lambda con: _alias_list(con, args))
     )
 
-    reject = _with_db(actions.add_parser("reject", help="reject a stored alias"))
+    reject = _with_db(commands.add_parser("reject", help="reject a stored alias"))
     reject.add_argument("alias_id", metavar="alias-id", type=int)
     reject.set_defaults(
         handler=lambda args: _run(
             args, lambda con: _alias_reject(con, args), writable=True
+        )
+    )
+
+
+def _with_inherited_db(parser: argparse.ArgumentParser) -> argparse.ArgumentParser:
+    """--db on a nested subcommand, defaulting to whatever its parent already read.
+
+    argparse copies a subparser's own defaults over the values the parent parsed,
+    so a plain default here would quietly discard `kb.py actions --db other.db done
+    3` and write to the repository database instead. SUPPRESS leaves the attribute
+    alone unless the flag is really given.
+    """
+    parser.add_argument(
+        "--db", type=Path, default=argparse.SUPPRESS, help="database path"
+    )
+
+    return parser
+
+
+def _actions_parser(subcommands) -> None:
+    queue = _with_db(
+        subcommands.add_parser("actions", help="work the queue of open actions")
+    )
+    queue.add_argument(
+        "--state",
+        choices=(*_ACTION_STATES, _ANY_STATE),
+        default="open",
+        help="only actions in this state; 'all' for every state",
+    )
+    queue.add_argument("--urgency", choices=urgencies.URGENCY_ORDER, default=None)
+    queue.add_argument("--event", type=int, default=None, help="one event's actions")
+    queue.add_argument("--format", choices=("text", "json"), default="text")
+    queue.set_defaults(
+        handler=lambda args: _run(args, lambda con: _actions_list(con, args))
+    )
+    commands = queue.add_subparsers(dest="actions_command")
+
+    show = _with_inherited_db(
+        commands.add_parser("show", help="render one action in full")
+    )
+    show.add_argument("action_id", metavar="id", type=int)
+    show.set_defaults(
+        handler=lambda args: _run(args, lambda con: _action_show(con, args))
+    )
+
+    done = _with_inherited_db(
+        commands.add_parser("done", help="close an action that has been carried out")
+    )
+    done.add_argument("action_id", metavar="id", type=int)
+    done.add_argument("--note", default=None, help="why, for the trail and the row")
+    done.set_defaults(
+        handler=lambda args: _run(
+            args, lambda con: _action_done(con, args), writable=True
+        )
+    )
+
+    dismiss = _with_inherited_db(
+        commands.add_parser("dismiss", help="close an action that never applied")
+    )
+    dismiss.add_argument("action_id", metavar="id", type=int)
+    dismiss.add_argument("--note", default=None, help="why, for the trail and the row")
+    dismiss.set_defaults(
+        handler=lambda args: _run(
+            args, lambda con: _action_dismiss(con, args), writable=True
+        )
+    )
+
+    snooze = _with_inherited_db(
+        commands.add_parser("snooze", help="defer an action for a number of days")
+    )
+    snooze.add_argument("action_id", metavar="id", type=int)
+    snooze.add_argument("days", type=int)
+    snooze.set_defaults(
+        handler=lambda args: _run(
+            args, lambda con: _action_snooze(con, args), writable=True
         )
     )
 
@@ -1071,6 +1555,7 @@ def _build_parser() -> argparse.ArgumentParser:
     _merge_parser(subcommands)
     _split_parser(subcommands)
     _alias_parser(subcommands)
+    _actions_parser(subcommands)
 
     return parser
 

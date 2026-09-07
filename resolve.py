@@ -463,6 +463,11 @@ class ResolveStats:
     adjudicated: int = 0
     facts_recorded: int = 0
     failed: int = 0
+    # The events an action derivation is worth paying for. Deriving an event whose
+    # dossier did not move spends an Opus call to be handed back the actions it
+    # already has, so the batch reports what moved rather than making the caller
+    # re-derive it from the timeline.
+    changed_event_ids: tuple[int, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -487,6 +492,7 @@ class _Outcome:
     duplicate: bool
     adjudicated: bool
     facts_recorded: int
+    materiality: str
 
 
 def _clipped(text: str, limit: int) -> str:
@@ -1247,13 +1253,14 @@ def _resolve(
         budget=budget,
     )
     facts = _asserted_facts(con, extraction, resolved)
+    materiality = _materiality(con, placement, extraction, facts)
     entry_id = events.append(
         con,
         event_id=placement.event_id,
         article_id=article_id,
         occurred_at=article.get("published_at"),
         development_type=extraction.development_type,
-        materiality=_materiality(con, placement, extraction, facts),
+        materiality=materiality,
         delta_summary=extraction.delta_summary,
         evidence=_entry_evidence(extraction),
         confidence=placement.confidence,
@@ -1269,6 +1276,14 @@ def _resolve(
         entry_id=entry_id,
         now=now,
     )
+    _advance(
+        con,
+        event_id=placement.event_id,
+        entry_id=entry_id,
+        development_type=extraction.development_type,
+        verdicts=verdicts,
+        now=now,
+    )
     _link_entities(con, event_id=placement.event_id, resolved=resolved, now=now)
     store.mark_resolved(con, article_id, now)
 
@@ -1279,7 +1294,48 @@ def _resolve(
         duplicate=placement.duplicate,
         adjudicated=placement.adjudicated,
         facts_recorded=sum(1 for verdict in verdicts if verdict.novel),
+        materiality=materiality,
     )
+
+
+def _advance(
+    con: sqlite3.Connection,
+    *,
+    event_id: int,
+    entry_id: int | None,
+    development_type: str,
+    verdicts: list[events.FactVerdict],
+    now: datetime,
+) -> None:
+    """Run the lifecycle state machine over the development just recorded.
+
+    Without this call `events.apply_state` had no production caller at all: every
+    event stayed in the state it was created in, `actions.close_for_event` could
+    never fire because it is handed that state, and Gate 2's `closed` kind was
+    unreachable in the live pipeline. An event the world had answered went on asking
+    the reader to act until it expired unheard.
+
+    Only the facts Gate 1 accepted are passed: `next_state` reads them to decide
+    whether a development reopens a settled event, and a restated status the ledger
+    already held is not a reopening.
+    """
+    before, after = events.apply_state(
+        con,
+        event_id=event_id,
+        entry_id=entry_id,
+        development_type=development_type,
+        facts={
+            verdict.fact.key: verdict.fact.value
+            for verdict in verdicts
+            if verdict.novel
+        },
+        now=now,
+    )
+
+    if after != before:
+        log.info(
+            "Event %s moved %s -> %s on a %s", event_id, before, after, development_type
+        )
 
 
 def _stored(con: sqlite3.Connection, article_id: str) -> None:
@@ -1352,6 +1408,23 @@ def _one(
         return None
 
 
+def _moved(stats: ResolveStats, outcome: _Outcome) -> tuple[int, ...]:
+    """The changed events after this outcome, in the order they first moved.
+
+    An event moved when it was created or when the article said something material
+    about it. An absorbed development adds a line to the timeline and nothing to the
+    ledger the actions are derived from, and a duplicate adds neither: paying Opus
+    to re-read either would buy the actions the event already has.
+    """
+    if not (outcome.created or outcome.materiality == "material"):
+        return stats.changed_event_ids
+
+    if outcome.event_id in stats.changed_event_ids:
+        return stats.changed_event_ids
+
+    return (*stats.changed_event_ids, outcome.event_id)
+
+
 def _tally(stats: ResolveStats, outcome: _Outcome) -> ResolveStats:
     return replace(
         stats,
@@ -1360,6 +1433,7 @@ def _tally(stats: ResolveStats, outcome: _Outcome) -> ResolveStats:
         duplicates=stats.duplicates + int(outcome.duplicate),
         adjudicated=stats.adjudicated + int(outcome.adjudicated),
         facts_recorded=stats.facts_recorded + outcome.facts_recorded,
+        changed_event_ids=_moved(stats, outcome),
     )
 
 

@@ -82,6 +82,21 @@ class TestSendDigest(unittest.TestCase):
         self.assertEqual(mock_send.call_args[0][2], "digest@mail.example.com")
 
     @patch("mailer.send_one")
+    def test_a_null_from_address_still_defaults_to_the_domain(self, mock_send):
+        """A bare `from:` line in config.yaml parses to None, not to an absent key.
+
+        `.get("from", default)` is defeated by it, requests drops a None form field,
+        and Mailgun refuses a message with no sender — so the clients receive nothing
+        while the run still records "ok".
+        """
+        cfg = _cfg()
+        cfg["email"]["from"] = None
+
+        send_digest(cfg, "Subj", "<p>x</p>")
+
+        self.assertEqual(mock_send.call_args[0][2], "digest@mail.example.com")
+
+    @patch("mailer.send_one")
     def test_attempts_every_recipient_even_when_one_fails(self, mock_send):
         mock_send.side_effect = [SendError("boom"), None, SendError("boom")]
 

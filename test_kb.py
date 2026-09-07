@@ -11,12 +11,15 @@ import unittest
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
+import actions
+import emission
 import kb
 import naming
 import store
 
 NOW = datetime(2026, 9, 7, 12, 0, tzinfo=timezone.utc)
 ISO = NOW.isoformat()
+EXPIRES = (NOW + timedelta(days=14)).isoformat()
 UTC_MIDNIGHT = datetime(2026, 9, 1, tzinfo=timezone.utc)
 
 
@@ -600,6 +603,24 @@ class _KBCase(unittest.TestCase):
                 "created_at": ISO,
             },
         )
+
+    def action(self, event_id=None, text="Upgrade to FortiOS 7.4.7", **columns):
+        fields = {
+            "event_id": event_id,
+            "condition": "if you run FortiOS SSL-VPN",
+            "text": text,
+            "verification": "confirm your build is >= 7.4.7",
+            "why": "Fortinet says the flaw is exploited in the wild",
+            "fingerprint": f"fp-{text}",
+            "action_class": "patch",
+            "urgency": "watch",
+            "state": "open",
+            "created_at": ISO,
+            "expires_at": EXPIRES,
+        }
+        fields.update(columns)
+
+        return self.insert("actions", fields)
 
     def entity_rows(self):
         return [
@@ -1673,6 +1694,635 @@ class TestAliasClaimants(_KBCase):
         self.assertNotIn("Turla", err)
 
 
+class _ActionQueueCase(_KBCase):
+    """A seeded action queue, driven through `kb.main` the way a reader drives it."""
+
+    def queue(self, argv):
+        return self.run_kb(["actions", *argv])
+
+    def listed(self, argv=()):
+        code, out, err = self.queue([*argv, "--format", "json"])
+
+        self.assertEqual((code, err), (0, ""))
+
+        return json.loads(out)
+
+    def ids(self, argv=()):
+        return [row["action_id"] for row in self.listed(argv)]
+
+    def stored(self, action_id):
+        return dict(
+            self.con.execute(
+                "SELECT * FROM actions WHERE action_id = ?", (action_id,)
+            ).fetchone()
+        )
+
+
+class TestActionsList(_ActionQueueCase):
+    def test_an_empty_database_lists_nothing(self):
+        code, out, err = self.queue([])
+
+        self.assertEqual((code, err), (0, ""))
+        self.assertIn("0 actions", out)
+
+    def test_an_open_action_is_shown_with_everything_needed_to_judge_it(self):
+        event_id = self.event(title="FortiOS SSL-VPN flaw")
+        action_id = self.action(event_id, urgency="now")
+
+        code, out, err = self.queue([])
+
+        self.assertEqual((code, err), (0, ""))
+        self.assertIn(f"#{action_id}", out)
+        self.assertIn("now", out)
+        self.assertIn("open", out)
+        self.assertIn("patch", out)
+        self.assertIn("if you run FortiOS SSL-VPN", out)
+        self.assertIn("Upgrade to FortiOS 7.4.7", out)
+        self.assertIn(f"event #{event_id}", out)
+        self.assertIn("FortiOS SSL-VPN flaw", out)
+        self.assertIn("1 actions", out)
+
+    def test_the_queue_is_ordered_by_urgency_then_by_age(self):
+        newer_now = self.action(
+            text="b", urgency="now", created_at="2026-09-05T00:00:00+00:00"
+        )
+        older_now = self.action(
+            text="a", urgency="now", created_at="2026-09-01T00:00:00+00:00"
+        )
+        this_week = self.action(
+            text="c", urgency="this_week", created_at="2026-08-01T00:00:00+00:00"
+        )
+        watch = self.action(
+            text="d", urgency="watch", created_at="2026-07-01T00:00:00+00:00"
+        )
+
+        self.assertEqual(self.ids(), [older_now, newer_now, this_week, watch])
+
+    def test_actions_of_one_urgency_created_together_stay_in_id_order(self):
+        first = self.action(text="a")
+        second = self.action(text="b")
+
+        self.assertEqual(self.ids(), [first, second])
+
+    def test_each_action_is_a_block_separated_by_a_blank_line(self):
+        self.action(text="a")
+        self.action(text="b")
+
+        code, out, _ = self.queue([])
+
+        self.assertEqual(code, 0)
+        self.assertEqual(out.rstrip("\n").count("\n\n"), 2)
+
+    def test_the_age_is_counted_in_whole_days_from_creation(self):
+        born = datetime.now(timezone.utc) - timedelta(days=30, hours=1)
+        self.action(created_at=born.isoformat())
+
+        (row,) = self.listed()
+
+        self.assertEqual(row["age_days"], 30)
+        self.assertIn("30d", self.queue([])[1])
+
+    def test_a_stamp_written_without_a_zone_is_read_as_utc(self):
+        born = datetime.now(timezone.utc) - timedelta(days=9, hours=1)
+        self.action(created_at=born.replace(tzinfo=None).isoformat())
+
+        (row,) = self.listed()
+
+        self.assertEqual(row["age_days"], 9)
+
+    def test_only_open_actions_are_listed_by_default(self):
+        open_id = self.action(text="open one")
+        self.action(text="done one", state="completed")
+        self.action(text="snoozed one", state="snoozed")
+
+        self.assertEqual(self.ids(), [open_id])
+
+    def test_state_all_lists_every_state(self):
+        open_id = self.action(text="open one")
+        closed_id = self.action(text="done one", state="completed")
+
+        self.assertEqual(self.ids(["--state", "all"]), [open_id, closed_id])
+
+    def test_state_names_one_state_to_list(self):
+        self.action(text="open one")
+        snoozed_id = self.action(text="snoozed one", state="snoozed")
+
+        self.assertEqual(self.ids(["--state", "snoozed"]), [snoozed_id])
+
+    def test_a_snoozed_action_says_when_it_comes_back(self):
+        """Without the wake date a live deferral and an elapsed one read identically,
+        and the reader working `--state snoozed` cannot tell which is due."""
+        wake = "2026-10-07T00:00:00+00:00"
+        action_id = self.action(
+            text="snoozed one", state="snoozed", next_surface_at=wake
+        )
+
+        code, out, err = self.queue(["--state", "snoozed"])
+
+        self.assertEqual((code, err), (0, ""))
+        self.assertIn(f"#{action_id}", out)
+        self.assertIn(wake, out)
+
+    def test_an_open_action_has_no_wake_line(self):
+        self.action(text="open one", next_surface_at="2026-10-07T00:00:00+00:00")
+
+        code, out, _ = self.queue([])
+
+        self.assertEqual(code, 0)
+        self.assertNotIn("wake", out)
+
+    def test_urgency_filters_to_one_rung(self):
+        urgent = self.action(text="a", urgency="now")
+        self.action(text="b", urgency="watch")
+
+        self.assertEqual(self.ids(["--urgency", "now"]), [urgent])
+
+    def test_event_filters_to_one_events_actions(self):
+        mine = self.event(title="FortiOS SSL-VPN flaw")
+        other = self.event(title="Ivanti appliance flaw")
+        wanted = self.action(mine, text="a")
+        self.action(other, text="b")
+
+        self.assertEqual(self.ids(["--event", str(mine)]), [wanted])
+
+    def test_event_reaches_the_actions_of_an_event_merged_into_it(self):
+        survivor = self.event(title="FortiOS SSL-VPN flaw")
+        absorbed = self.event(title="FortiOS flaw, again")
+        self.con.execute(
+            "UPDATE entities SET merged_into = ?, status = 'merged' WHERE entity_id = ?",
+            (survivor, absorbed),
+        )
+        self.con.commit()
+        action_id = self.action(absorbed, text="a")
+
+        self.assertEqual(self.ids(["--event", str(survivor)]), [action_id])
+
+    def test_an_action_with_no_event_is_still_listed(self):
+        action_id = self.action(None)
+
+        code, out, _ = self.queue([])
+
+        self.assertEqual(code, 0)
+        self.assertIn(f"#{action_id}", out)
+        self.assertIn("no event", out)
+
+    def test_json_round_trips(self):
+        event_id = self.event()
+        action_id = self.action(event_id, urgency="this_week")
+
+        (row,) = self.listed()
+
+        self.assertEqual(row["action_id"], action_id)
+        self.assertEqual(row["event_id"], event_id)
+        self.assertEqual(row["urgency"], "this_week")
+        self.assertEqual(row["state"], "open")
+        self.assertEqual(row["condition"], "if you run FortiOS SSL-VPN")
+        self.assertEqual(row["text"], "Upgrade to FortiOS 7.4.7")
+        self.assertEqual(row["event_title"], "FortiOS SSL-VPN flaw")
+
+    def test_json_on_an_empty_queue_is_an_empty_list(self):
+        self.assertEqual(self.listed(), [])
+
+
+class TestActionsShow(_ActionQueueCase):
+    def test_show_renders_all_four_parts_with_the_event_and_the_dates(self):
+        event_id = self.event(title="FortiOS SSL-VPN flaw")
+        action_id = self.action(event_id, urgency="now")
+
+        code, out, err = self.queue(["show", str(action_id)])
+
+        self.assertEqual((code, err), (0, ""))
+        self.assertIn(f"action #{action_id}", out)
+        self.assertIn("patch", out)
+        self.assertIn("now", out)
+        self.assertIn("if you run FortiOS SSL-VPN", out)
+        self.assertIn("Upgrade to FortiOS 7.4.7", out)
+        self.assertIn("confirm your build is >= 7.4.7", out)
+        self.assertIn("Fortinet says the flaw is exploited in the wild", out)
+        self.assertIn(f"#{event_id}", out)
+        self.assertIn("FortiOS SSL-VPN flaw", out)
+        self.assertIn(ISO, out)
+        self.assertIn(EXPIRES, out)
+
+    def test_show_says_an_absent_field_out_loud_rather_than_leaving_a_blank(self):
+        """render_action promises all four parts are always shown.
+
+        A verification the grounding rules dropped is a fact about the action, and a
+        blank line where it should be reads as a rendering bug rather than the refusal
+        it is. Nothing pinned that promise, so dropping any of the placeholders left
+        the whole suite green.
+        """
+        action_id = self.action(verification=None, why=None)
+
+        code, out, err = self.queue(["show", str(action_id)])
+
+        self.assertEqual((code, err), (0, ""))
+        self.assertIn(f"verify    {kb._NOTHING}", out)
+        self.assertIn(f"because   {kb._NOTHING}", out)
+        self.assertIn(f"next      {kb._NOTHING}", out)
+        self.assertNotIn("closed", out)
+
+    def test_show_says_when_an_action_has_never_been_emitted(self):
+        action_id = self.action()
+
+        code, out, _ = self.queue(["show", str(action_id)])
+
+        self.assertEqual(code, 0)
+        self.assertIn("never emitted", out)
+
+    def test_show_reports_the_emission_history_it_has(self):
+        action_id = self.action(
+            emit_count=2,
+            first_emitted_at="2026-09-01T00:00:00+00:00",
+            last_emitted_at="2026-09-05T00:00:00+00:00",
+            next_surface_at="2026-09-12T00:00:00+00:00",
+        )
+
+        code, out, _ = self.queue(["show", str(action_id)])
+
+        self.assertEqual(code, 0)
+        self.assertIn("2 times", out)
+        self.assertIn("2026-09-01T00:00:00+00:00", out)
+        self.assertIn("2026-09-05T00:00:00+00:00", out)
+        self.assertIn("2026-09-12T00:00:00+00:00", out)
+
+    def test_show_admits_an_action_that_carries_no_verification(self):
+        action_id = self.action(verification=None, why=None)
+
+        code, out, _ = self.queue(["show", str(action_id)])
+
+        self.assertEqual(code, 0)
+        self.assertIn("none", out)
+
+    def test_show_reports_how_a_closed_action_was_closed(self):
+        action_id = self.action(
+            state="completed", closed_at=ISO, close_reason="patched on 2026-09-07"
+        )
+
+        code, out, _ = self.queue(["show", str(action_id)])
+
+        self.assertEqual(code, 0)
+        self.assertIn("completed", out)
+        self.assertIn("patched on 2026-09-07", out)
+
+    def test_show_names_an_action_with_no_event(self):
+        action_id = self.action(None)
+
+        code, out, _ = self.queue(["show", str(action_id)])
+
+        self.assertEqual(code, 0)
+        self.assertIn("no event", out)
+
+    def test_show_refuses_an_action_id_that_does_not_exist(self):
+        code, out, err = self.queue(["show", "404"])
+
+        self.assertEqual(code, 2)
+        self.assertEqual(out, "")
+        self.assertIn("unknown action 404", err)
+
+
+class TestActionsDone(_ActionQueueCase):
+    def test_done_completes_the_action_and_stamps_it(self):
+        action_id = self.action(self.event())
+
+        code, out, err = self.queue(["done", str(action_id)])
+
+        self.assertEqual((code, err), (0, ""))
+        self.assertIn(f"#{action_id}", out)
+        row = self.stored(action_id)
+        self.assertEqual(row["state"], "completed")
+        self.assertIsNotNone(row["closed_at"])
+        self.assertTrue(row["close_reason"])
+
+    def test_done_takes_its_close_reason_from_the_note(self):
+        action_id = self.action()
+
+        self.queue(["done", str(action_id), "--note", "patched on 2026-09-07"])
+
+        self.assertEqual(
+            self.stored(action_id)["close_reason"], "patched on 2026-09-07"
+        )
+
+    def test_done_is_recorded_as_a_manual_decision(self):
+        event_id = self.event()
+        action_id = self.action(event_id)
+
+        self.queue(["done", str(action_id), "--note", "patched"])
+
+        (row,) = self.decision_rows()
+        self.assertEqual(row["actor"], "manual")
+        self.assertEqual(row["scope"], "entity")
+        self.assertEqual(row["decision"], "match")
+        self.assertEqual(row["method"], "manual_action_done")
+        self.assertEqual(row["entity_type"], "event")
+        self.assertEqual(row["chosen_id"], event_id)
+        self.assertEqual(row["mention_text"], "Upgrade to FortiOS 7.4.7")
+        self.assertEqual(
+            row["reasoning"], f"manual completion of action #{action_id}: patched"
+        )
+
+    def test_done_clears_the_checkpoint_so_nothing_can_resurface_it(self):
+        action_id = self.action(next_surface_at="2026-09-01T00:00:00+00:00")
+
+        self.queue(["done", str(action_id)])
+
+        self.assertIsNone(self.stored(action_id)["next_surface_at"])
+
+    def test_done_can_close_a_snoozed_action(self):
+        action_id = self.action(state="snoozed")
+
+        code, _, err = self.queue(["done", str(action_id)])
+
+        self.assertEqual((code, err), (0, ""))
+        self.assertEqual(self.stored(action_id)["state"], "completed")
+
+    def test_done_refuses_an_action_that_is_already_closed(self):
+        action_id = self.action(
+            state="completed", closed_at=ISO, close_reason="event_resolved"
+        )
+
+        code, out, err = self.queue(["done", str(action_id)])
+
+        self.assertEqual(code, 2)
+        self.assertEqual(out, "")
+        self.assertIn(f"cannot complete action #{action_id}", err)
+        self.assertIn("already completed", err)
+        self.assertIn("event_resolved", err)
+        self.assertEqual(self.decision_rows(), [])
+
+    def test_done_refuses_a_superseded_action_that_carries_no_close_reason(self):
+        action_id = self.action(state="superseded")
+
+        code, _, err = self.queue(["done", str(action_id)])
+
+        self.assertEqual(code, 2)
+        self.assertIn("already superseded", err)
+        self.assertNotIn("None", err)
+
+    def test_done_refuses_an_action_id_that_does_not_exist(self):
+        code, out, err = self.queue(["done", "404"])
+
+        self.assertEqual(code, 2)
+        self.assertEqual(out, "")
+        self.assertIn("unknown action 404", err)
+        self.assertEqual(self.decision_rows(), [])
+
+
+class TestActionsDismiss(_ActionQueueCase):
+    def test_dismiss_marks_the_action_dismissed_and_stamps_it(self):
+        action_id = self.action()
+
+        code, out, err = self.queue(["dismiss", str(action_id)])
+
+        self.assertEqual((code, err), (0, ""))
+        self.assertIn(f"#{action_id}", out)
+        row = self.stored(action_id)
+        self.assertEqual(row["state"], "dismissed")
+        self.assertIsNotNone(row["closed_at"])
+        self.assertTrue(row["close_reason"])
+        self.assertIsNone(row["next_surface_at"])
+
+    def test_dismiss_takes_its_close_reason_from_the_note(self):
+        action_id = self.action()
+
+        self.queue(["dismiss", str(action_id), "--note", "we do not run FortiOS"])
+
+        self.assertEqual(
+            self.stored(action_id)["close_reason"], "we do not run FortiOS"
+        )
+
+    def test_dismiss_is_recorded_as_a_manual_rejection(self):
+        event_id = self.event()
+        action_id = self.action(event_id)
+
+        self.queue(["dismiss", str(action_id)])
+
+        (row,) = self.decision_rows()
+        self.assertEqual(row["actor"], "manual")
+        self.assertEqual(row["scope"], "entity")
+        self.assertEqual(row["decision"], "reject")
+        self.assertEqual(row["method"], "manual_action_dismiss")
+        self.assertEqual(row["chosen_id"], event_id)
+        self.assertIn(f"manual dismissal of action #{action_id}", row["reasoning"])
+
+    def test_dismiss_refuses_an_action_that_is_already_closed(self):
+        action_id = self.action(state="dismissed", closed_at=ISO, close_reason="no")
+
+        code, out, err = self.queue(["dismiss", str(action_id)])
+
+        self.assertEqual(code, 2)
+        self.assertEqual(out, "")
+        self.assertIn(f"cannot dismiss action #{action_id}", err)
+        self.assertIn("already dismissed", err)
+
+    def test_dismiss_refuses_an_action_id_that_does_not_exist(self):
+        code, _, err = self.queue(["dismiss", "404"])
+
+        self.assertEqual(code, 2)
+        self.assertIn("unknown action 404", err)
+
+
+class TestActionsSnooze(_ActionQueueCase):
+    def test_snooze_defers_the_action_to_a_dated_checkpoint(self):
+        action_id = self.action(next_surface_at="2026-09-01T00:00:00+00:00")
+
+        code, out, err = self.queue(["snooze", str(action_id), "5"])
+
+        self.assertEqual((code, err), (0, ""))
+        self.assertIn(f"#{action_id}", out)
+        row = self.stored(action_id)
+        self.assertEqual(row["state"], "snoozed")
+        woken = datetime.fromisoformat(row["next_surface_at"])
+        self.assertAlmostEqual(
+            (woken - datetime.now(timezone.utc)).total_seconds(),
+            timedelta(days=5).total_seconds(),
+            delta=60,
+        )
+
+    def test_snooze_leaves_the_action_closed_by_nothing(self):
+        action_id = self.action()
+
+        self.queue(["snooze", str(action_id), "5"])
+
+        row = self.stored(action_id)
+        self.assertIsNone(row["closed_at"])
+        self.assertIsNone(row["close_reason"])
+
+    def test_snooze_is_recorded_as_a_manual_decision(self):
+        event_id = self.event()
+        action_id = self.action(event_id)
+
+        self.queue(["snooze", str(action_id), "5"])
+
+        (row,) = self.decision_rows()
+        self.assertEqual(row["actor"], "manual")
+        self.assertEqual(row["scope"], "entity")
+        self.assertEqual(row["decision"], "abstain")
+        self.assertEqual(row["method"], "manual_action_snooze")
+        self.assertEqual(row["chosen_id"], event_id)
+        self.assertIn("5 days", row["reasoning"])
+
+    def test_a_snooze_can_be_extended(self):
+        action_id = self.action(state="snoozed")
+
+        code, _, err = self.queue(["snooze", str(action_id), "5"])
+
+        self.assertEqual((code, err), (0, ""))
+        self.assertEqual(self.stored(action_id)["state"], "snoozed")
+
+    def test_a_snooze_past_the_expiry_says_the_action_will_not_come_back(self):
+        expires = (datetime.now(timezone.utc) + timedelta(days=3)).isoformat()
+        action_id = self.action(expires_at=expires)
+
+        code, out, _ = self.queue(["snooze", str(action_id), "90"])
+
+        self.assertEqual(code, 0)
+        self.assertIn("expire unheard", out)
+        self.assertIn(expires, out)
+
+    def test_a_snooze_inside_the_expiry_says_nothing_about_expiring(self):
+        expires = (datetime.now(timezone.utc) + timedelta(days=60)).isoformat()
+        action_id = self.action(expires_at=expires)
+
+        code, out, _ = self.queue(["snooze", str(action_id), "2"])
+
+        self.assertEqual(code, 0)
+        self.assertNotIn("expire", out)
+
+    def test_snooze_refuses_a_span_shorter_than_a_day(self):
+        action_id = self.action()
+
+        code, out, err = self.queue(["snooze", str(action_id), "0"])
+
+        self.assertEqual(code, 2)
+        self.assertEqual(out, "")
+        self.assertIn("at least one day", err)
+        self.assertEqual(self.stored(action_id)["state"], "open")
+
+    def test_snooze_refuses_a_span_that_runs_off_the_end_of_the_calendar(self):
+        """Every command has to reach the user as a message and exit 2, not a traceback.
+
+        `now + timedelta(days=n)` raises OverflowError twice over — once for a date
+        past year 9999, once for an int too large for a C int — and OverflowError was
+        not in `_FAILURES`, so both escaped as a traceback and exit 1.
+        """
+        action_id = self.action()
+
+        for days in ("3652059", "99999999999"):
+            with self.subTest(days=days):
+                code, out, err = self.queue(["snooze", str(action_id), days])
+
+                self.assertEqual(code, 2)
+                self.assertEqual(out, "")
+                self.assertIn("calendar", err)
+                self.assertEqual(self.stored(action_id)["state"], "open")
+
+    def test_snooze_refuses_an_action_that_is_already_closed(self):
+        action_id = self.action(
+            state="expired", closed_at=ISO, close_reason="expired_unheard"
+        )
+
+        code, _, err = self.queue(["snooze", str(action_id), "5"])
+
+        self.assertEqual(code, 2)
+        self.assertIn(f"cannot snooze action #{action_id}", err)
+        self.assertIn("already expired", err)
+
+    def test_snooze_refuses_an_action_id_that_does_not_exist(self):
+        code, _, err = self.queue(["snooze", "404", "5"])
+
+        self.assertEqual(code, 2)
+        self.assertIn("unknown action 404", err)
+
+
+class TestActionsReachTheLifecycle(_ActionQueueCase):
+    """What the hand-written states mean to the engine that reads them next.
+
+    These are the tests that make the snooze decision real: a deferral that the
+    ageing gate refused would never come back, and one the expiry refused would
+    outlive the advice it carries.
+    """
+
+    def _snapshot(self):
+        return actions.snapshot(self.con)
+
+    def test_a_snoozed_action_comes_back_when_the_snooze_ends(self):
+        action_id = self.action(self.event())
+        self.queue(["snooze", str(action_id), "5"])
+        state = self._snapshot()
+        woken = datetime.now(timezone.utc) + timedelta(days=5)
+
+        changes = emission.action_delta(state, state, woken)
+
+        self.assertEqual([c.kind for c in changes], ["ageing"])
+        self.assertEqual(changes[0].action_id, action_id)
+
+    def test_a_snoozed_action_stays_quiet_until_then(self):
+        action_id = self.action(self.event())
+        self.queue(["snooze", str(action_id), "5"])
+        state = self._snapshot()
+
+        self.assertEqual(
+            emission.action_delta(state, state, datetime.now(timezone.utc)), []
+        )
+
+    def test_a_snooze_does_not_outlive_the_advice(self):
+        action_id = self.action(self.event())
+        self.queue(["snooze", str(action_id), "90"])
+
+        expired = actions.expire(self.con, NOW + timedelta(days=30))
+
+        self.assertEqual([row["action_id"] for row in expired], [action_id])
+
+    def test_a_completed_action_is_out_of_the_queue_and_out_of_the_brief(self):
+        action_id = self.action(
+            self.event(), next_surface_at="2026-09-01T00:00:00+00:00"
+        )
+        before = self._snapshot()
+        self.queue(["done", str(action_id)])
+        after = self._snapshot()
+
+        self.assertEqual(actions.open_actions(self.con), [])
+        self.assertEqual(
+            [c.kind for c in emission.action_delta(before, after, NOW)], ["closed"]
+        )
+
+    def test_a_dismissed_action_never_surfaces_again(self):
+        action_id = self.action(
+            self.event(), next_surface_at="2026-09-01T00:00:00+00:00"
+        )
+        before = self._snapshot()
+        self.queue(["dismiss", str(action_id)])
+        after = self._snapshot()
+
+        self.assertEqual(actions.open_actions(self.con), [])
+        self.assertEqual(emission.action_delta(before, after, NOW), [])
+        self.assertEqual(actions.expire(self.con, NOW + timedelta(days=90)), [])
+
+
+class TestActionsCommandLine(_ActionQueueCase):
+    def test_a_database_named_before_the_subcommand_is_the_one_written(self):
+        action_id = self.action()
+
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            code = kb.main(["actions", "--db", self.db_path, "done", str(action_id)])
+
+        self.assertEqual((code, err.getvalue()), (0, ""))
+        self.assertEqual(self.stored(action_id)["state"], "completed")
+
+    def test_a_write_refuses_a_database_that_is_not_there(self):
+        missing = os.path.join(self.dir, "typo.db")
+
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            code = kb.main(["actions", "done", "1", "--db", missing])
+
+        self.assertEqual(code, 2)
+        self.assertIn("typo.db", err.getvalue())
+        self.assertFalse(os.path.exists(missing))
+
+
 class TestReadAndWritePathsAreSeparate(_KBCase):
     """Read commands may never acquire a writable handle."""
 
@@ -1695,6 +2345,7 @@ class TestReadAndWritePathsAreSeparate(_KBCase):
             chosen_id=entity_id,
             confidence=0.9,
         )
+        action_id = self.action(self.event())
         before = self.fingerprint()
         commands = (
             ["show", "actor:APT29"],
@@ -1702,6 +2353,8 @@ class TestReadAndWritePathsAreSeparate(_KBCase):
             ["audit"],
             ["articles", "--since", "7d"],
             ["alias", "list", "actor:APT29"],
+            ["actions"],
+            ["actions", "show", str(action_id)],
         )
 
         for argv in commands:

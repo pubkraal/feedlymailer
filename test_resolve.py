@@ -1514,6 +1514,76 @@ class TestTheAutomaticPaths(_ResolveTest):
         self.assertTrue(found[0].signals.shared_vendor)
 
 
+class TestTheLifecycleRuns(_ResolveTest):
+    """`events.apply_state` had no production caller, so no event ever left its state."""
+
+    def _cve(self):
+        return _entity(
+            name="CVE-2026-1111", entity_type="vulnerability", role="subject"
+        )
+
+    def test_a_development_moves_the_event_and_stamps_the_entry(self):
+        vuln = self._entity("CVE-2026-1111", "vulnerability")
+        existing = self._event(links=[vuln])
+
+        self._resolve(_Client(), extraction=_extraction(entities=[self._cve()]))
+
+        self.assertEqual(self._event_row(existing)["state"], "mitigated")
+        entry = self._timeline(existing)[-1]
+        self.assertEqual(entry["state_before"], "emerging")
+        self.assertEqual(entry["state_after"], "mitigated")
+
+    def test_a_correction_retracts_the_event(self):
+        vuln = self._entity("CVE-2026-1111", "vulnerability")
+        existing = self._event(links=[vuln])
+
+        self._resolve(
+            _Client(),
+            extraction=_extraction(
+                development_type="correction", entities=[self._cve()]
+            ),
+        )
+
+        self.assertEqual(self._event_row(existing)["state"], "retracted")
+
+    def test_a_restated_fact_does_not_reopen_a_settled_event(self):
+        """Only what Gate 1 accepted may move the machine.
+
+        `next_state` reads the facts to decide whether a development reopens a settled
+        event, and its own reasoning is that both readings are of accepted facts —
+        `novelty.is_novel` refuses a backward exploitation status outright. Handing it
+        every asserted fact instead would let a wire rerun that added nothing drag a
+        mitigated event back to `developing`.
+        """
+        vuln = self._entity("CVE-2026-1111", "vulnerability")
+        existing = self._event(links=[vuln], state="mitigated")
+        events.record_facts(
+            self.con,
+            event_id=existing,
+            facts=[novelty.Fact("exploitation_status", "exploited_in_wild")],
+            article_id=None,
+            entry_id=None,
+            now=NOW,
+        )
+
+        self._resolve(
+            _Client(),
+            extraction=_extraction(
+                development_type="exploitation_status_change",
+                entities=[self._cve()],
+                facts=[
+                    _fact(
+                        key="exploitation_status",
+                        value="exploited_in_wild",
+                        evidence="Attackers exploited the bug before the fix landed.",
+                    )
+                ],
+            ),
+        )
+
+        self.assertEqual(self._event_row(existing)["state"], "mitigated")
+
+
 class TestWhatResolutionWrites(_ResolveTest):
 
     def test_every_extracted_entity_is_resolved_and_recorded(self):
@@ -2034,6 +2104,71 @@ class TestRunningABatch(_ResolveTest):
 
         self.assertEqual(stats.matched, 1)
         self.assertEqual(stats.facts_recorded, 0)
+
+    def test_the_batch_reports_the_events_whose_dossier_moved(self):
+        client = _Client(_extraction(), _extraction())
+
+        stats = self._run(client)
+
+        self.assertEqual(
+            sorted(stats.changed_event_ids),
+            sorted(row["event_id"] for row in self._events()),
+        )
+
+    def test_an_event_is_reported_once_however_many_articles_moved_it(self):
+        vuln = self._entity("CVE-2026-1111", "vulnerability")
+        event_id = self._event(links=[vuln])
+        extraction = _extraction(
+            entities=[
+                _entity(
+                    name="CVE-2026-1111", entity_type="vulnerability", role="subject"
+                )
+            ]
+        )
+
+        stats = self._run(_Client(extraction, extraction), self._articles())
+
+        self.assertEqual(stats.matched, 2)
+        self.assertEqual(stats.changed_event_ids, (event_id,))
+
+    def test_a_duplicate_moves_no_dossier_and_earns_no_derivation(self):
+        vuln = self._entity("CVE-2026-1111", "vulnerability")
+        first = self._article("old", title="Fortinet patches SSL-VPN flaw")
+        self._event(article=first, links=[vuln])
+        extraction = _extraction(
+            event_kind="breach",
+            entities=[
+                _entity(
+                    name="CVE-2026-1111", entity_type="vulnerability", role="subject"
+                )
+            ],
+        )
+
+        stats = self._run(
+            _Client(extraction),
+            [self._article("a0", title="Fortinet patches SSL-VPN flaw")],
+        )
+
+        self.assertEqual(stats.duplicates, 1)
+        self.assertEqual(stats.changed_event_ids, ())
+
+    def test_an_absorbed_development_moves_no_dossier(self):
+        vuln = self._entity("CVE-2026-1111", "vulnerability")
+        self._event(links=[vuln])
+        extraction = _extraction(
+            development_type="analysis",
+            facts=[],
+            entities=[
+                _entity(
+                    name="CVE-2026-1111", entity_type="vulnerability", role="subject"
+                )
+            ],
+        )
+
+        stats = self._run(_Client(extraction), [self._article("a0")])
+
+        self.assertEqual(stats.matched, 1)
+        self.assertEqual(stats.changed_event_ids, ())
 
     def test_an_empty_batch_does_nothing(self):
         stats = self._run(_Client(), [])

@@ -207,15 +207,30 @@ class TestActionDeltaClosed(unittest.TestCase):
                 self.assertIn(state, changes[0].detail)
 
     def test_dismissed_is_not_a_closure(self):
+        """Only `kb.py actions dismiss` writes it, so it is the reader's own verdict.
+
+        Telling them tomorrow that they can stop watching something they struck off
+        themselves is not news. A completion is reported whatever wrote it, because
+        `actions.close_for_event` writes that one too.
+        """
         changes = action_delta(
             [_action(state="open")], [_action(state="dismissed")], NOW
         )
 
         self.assertEqual(changes, [])
 
-    def test_closure_from_a_non_open_state_is_not_emitted(self):
+    def test_closure_from_any_live_state_is_emitted(self):
+        for state in ("open", "snoozed"):
+            with self.subTest(state=state):
+                changes = action_delta(
+                    [_action(state=state)], [_action(state="completed")], NOW
+                )
+
+                self.assertEqual([c.kind for c in changes], ["closed"])
+
+    def test_an_action_closed_before_this_run_is_not_reported_again(self):
         changes = action_delta(
-            [_action(state="snoozed")], [_action(state="completed")], NOW
+            [_action(state="completed")], [_action(state="completed")], NOW
         )
 
         self.assertEqual(changes, [])
@@ -267,8 +282,17 @@ class TestActionDeltaAgeing(unittest.TestCase):
 
         self.assertEqual(action_delta([state], [state], NOW), [])
 
-    def test_only_open_actions_age(self):
-        for state_name in ("snoozed", "dismissed", "superseded"):
+    def test_every_live_action_ages(self):
+        for state_name in ("open", "snoozed"):
+            with self.subTest(state=state_name):
+                state = _action(state=state_name, next_surface_at=NOW)
+
+                self.assertEqual(
+                    [c.kind for c in action_delta([state], [state], NOW)], ["ageing"]
+                )
+
+    def test_an_action_out_of_play_does_not_age(self):
+        for state_name in ("dismissed", "superseded", "completed", "expired"):
             with self.subTest(state=state_name):
                 state = _action(state=state_name, next_surface_at=NOW)
 

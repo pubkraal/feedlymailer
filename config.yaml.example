@@ -40,6 +40,12 @@ knowledge_base:
   # Max LLM adjudications per run when an article's event is ambiguous.
   adjudication_budget: 30
 
+  # How often the duplicate-event reconciliation sweep runs, in days. It is a
+  # weekly sweep by design: a four-hourly cron that ran it every time would spend
+  # six days of merge calls a week to be told the same thing. The last sweep is
+  # recorded in decision_log, so restarting the cron does not restart the clock.
+  reconcile_days: 7
+
   # Vendor names too generic to link two stories together.
   generic_vendors:
     - "Microsoft"
@@ -58,6 +64,20 @@ knowledge_base:
     timeout_s: 10.0              # Per-request timeout
     max_bytes: 2000000           # Refuse a body larger than this
     max_fetches_per_run: 80      # Hard cap on outbound requests per run
+
+# ── Actions (Phase 3) ─────────────────────────────────────────────────────────
+# The action ledger: what the reader should do, derived from an event whose
+# dossier moved. Wrapped like the knowledge base — a failure here is logged and
+# the run is recorded as "partial", and the ordinary digest still goes out.
+actions:
+  # Max Opus derivations per run. One event whose dossier moved is worth one call;
+  # the cap is what stops a day of heavy news spending an unbounded amount.
+  derivation_budget: 20
+
+# ── Digest presentation ───────────────────────────────────────────────────────
+digest:
+  # Heading on the owner-only [SHADOW] action brief (digest.py --shadow).
+  brief_heading: "Action brief"
 
 mailgun:
   api_key: "key-..."             # or set MAILGUN_API_KEY

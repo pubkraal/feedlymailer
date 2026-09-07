@@ -1,5 +1,7 @@
 """Tests for digest.py — one run observed through the email it produced and the database it left."""
 
+import contextlib
+import io
 import logging
 import sqlite3
 import tempfile
@@ -8,11 +10,18 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from unittest.mock import patch
 
+import actions
+import brief
 import digest
+import events
 import extract
+import kb
+import llm
 import relevance
 import resolve
+import stats
 import store
+import mailer
 from fetcher import FetchPolicy, FetchResult
 from mailer import SendError
 
@@ -27,6 +36,8 @@ _ROUTE_HEADS = {
     "actions": relevance.ACTIONS_SYSTEM.split("\n", 1)[0],
     "extract": extract.EXTRACT_SYSTEM.split("\n", 1)[0],
     "adjudicate": resolve.ADJUDICATION_SYSTEM.split("\n", 1)[0],
+    "derive": actions.DERIVE_SYSTEM.split("\n", 1)[0],
+    "reconcile": events.RECONCILE_SYSTEM.split("\n", 1)[0],
 }
 
 
@@ -90,6 +101,8 @@ class _FakeClient:
         unparseable=(),
         extractions=None,
         adjudication=None,
+        proposals=None,
+        merge=None,
     ):
         self.scores = dict(scores or {})
         self.summaries = dict(summaries or {})
@@ -98,6 +111,8 @@ class _FakeClient:
         self.unparseable = set(unparseable)
         self.extractions = dict(extractions or {})
         self.adjudication = adjudication
+        self.proposals = dict(proposals or {})
+        self.merge = merge
         self.calls = []
         self.messages = _FakeMessages(self)
 
@@ -114,7 +129,21 @@ class _FakeClient:
         if route == "adjudicate":
             return _ParsedMessage(self.adjudication)
 
+        if route == "derive":
+            return _ParsedMessage(self._proposed(prompt))
+
+        if route == "reconcile":
+            return _ParsedMessage(self.merge)
+
         return self._response(route)
+
+    def _proposed(self, prompt):
+        """The canned proposals for whichever event's dossier the prompt carries."""
+        for title, proposed in self.proposals.items():
+            if title in prompt:
+                return proposed
+
+        return None
 
     def _response(self, route):
         if route == "relevance":
@@ -165,7 +194,10 @@ def _cfg(**over):
         "debug": False,
         "anthropic": {"api_key": "test-key", "model": "test-model"},
         "mailgun": {"api_key": "mg-key", "domain": "mail.example.test"},
-        "email": {"to": ["reader@example.test"]},
+        "email": {
+            "to": ["reader@example.test"],
+            "urgent_to": ["owner@example.test"],
+        },
         "interests": "vulnerability management",
         "feeds": {"max_relevant_per_category": 5},
     }
@@ -217,6 +249,23 @@ def _reported(article_id="a1", **over):
     )
 
 
+def _patched(title="Title a1", **over):
+    """A canned extraction whose evidence quotes the CVE span."""
+    fields = {
+        "facts": [
+            extract.ExtractedFact(
+                key="patch_status",
+                value="patch_available",
+                numeric=None,
+                evidence=CVE_SPAN,
+            )
+        ]
+    }
+    fields.update(over)
+
+    return _extraction(title, **fields)
+
+
 def _extraction(title="Title a1", **over):
     fields = {
         "event_title": f"Event behind {title}",
@@ -245,6 +294,52 @@ def _extraction(title="Title a1", **over):
     fields.update(over)
 
     return extract.Extraction(**fields)
+
+
+CVE_SPAN = "Fortinet says CVE-2026-1111 is fixed in FortiOS 7.4.7"
+
+
+def _vendor(name="Fortinet"):
+    """The vendor an action's condition has to name to be grounded."""
+    return extract.ExtractedEntity(
+        name=name,
+        entity_type="vendor",
+        role="affected",
+        mention_text=name,
+        evidence=CVE_SPAN,
+    )
+
+
+def _vulnerability(name="CVE-2026-1111"):
+    """The shared entity that makes two events look like one story."""
+    return extract.ExtractedEntity(
+        name=name,
+        entity_type="vulnerability",
+        role="subject",
+        mention_text=name,
+        evidence=CVE_SPAN,
+    )
+
+
+def _proposal(**over):
+    """A proposal that survives grounding against the canned extraction above."""
+    fields = {
+        "disposition": "ADD",
+        "supersedes": None,
+        "condition": "If you run Fortinet FortiGate with SSL-VPN exposed",
+        "text": "Apply FortiOS 7.4.7 or later",
+        "verification": "Confirm your build is >= 7.4.7",
+        "why": "A pre-auth flaw is fixed in 7.4.7",
+        "action_class": "patch",
+        "evidence": SPAN,
+    }
+    fields.update(over)
+
+    return actions.ProposedAction(**fields)
+
+
+def _proposals(*proposed):
+    return actions.ActionProposals(actions=list(proposed) or [_proposal()])
 
 
 class _FrozenClock(datetime):
@@ -300,6 +395,7 @@ class _DigestRun(unittest.TestCase):
         self.client = _FakeClient()
         self.api_keys = []
         self.emails = []
+        self.sent = []
         self.send_error = None
         self.fetcher = _FakeFetcher()
         self.log_text = ""
@@ -314,7 +410,12 @@ class _DigestRun(unittest.TestCase):
         if self.send_error is not None:
             raise self.send_error
 
+        self.sent.append({"cfg": cfg, "subject": subject, "html": html})
         self.emails.append((subject, html))
+
+    def recipients(self):
+        """Every address every outbound call would actually have delivered to."""
+        return [address for call in self.sent for address in call["cfg"]["email"]["to"]]
 
     def _build_client(self, api_key, *args, **kwargs):
         self.api_keys.append(api_key)
@@ -369,15 +470,24 @@ class _DigestRun(unittest.TestCase):
         finally:
             con.close()
 
-    def rows(self, sql, path=None):
+    def rows(self, sql, path=None, parameters=()):
         con = self._open(path)
         try:
-            return [dict(row) for row in con.execute(sql)]
+            return [dict(row) for row in con.execute(sql, parameters)]
         finally:
             con.close()
 
     def events(self, path=None):
         return self.rows("SELECT * FROM events ORDER BY event_id", path)
+
+    def actions(self, path=None):
+        return self.rows("SELECT * FROM actions ORDER BY action_id", path)
+
+    def metrics(self, path=None):
+        return self.rows(
+            "SELECT * FROM daily_metrics ORDER BY day, category",
+            path,
+        )
 
     def facts(self, path=None):
         return self.rows(
@@ -1490,12 +1600,1189 @@ class DryRunTest(_DigestRun):
         self.assertFalse(self.target.exists())
 
 
-class InvisibilityTest(_DigestRun):
-    """Phase 2 is invisible: nothing in the knowledge base may reach the email."""
+class ActionEngineTest(_DigestRun):
+    """The action engine runs on every run, between the knowledge base and the gate."""
 
-    def _email_from(self, db_name, extractions):
+    def setUp(self):
+        super().setUp()
+        self.fetched = [_reported("a1")]
+        self.client = _FakeClient(
+            scores={"a1": True},
+            summaries={"a1": "Patch it today."},
+            extractions={"Title a1": _extraction()},
+            proposals={"Event behind Title a1": _proposals()},
+        )
+
+    def test_an_ingested_article_opens_an_action(self):
+        self.run_digest(IN_WINDOW)
+
+        opened = self.actions()
+        self.assertEqual(len(opened), 1)
+        self.assertEqual(opened[0]["text"], "Apply FortiOS 7.4.7 or later")
+        self.assertEqual(opened[0]["state"], "open")
+        self.assertEqual(opened[0]["urgency"], "this_month")
+
+    def test_only_the_events_whose_dossier_moved_are_derived(self):
+        self.run_digest(IN_WINDOW)
+        self.fetched = []
+
+        self.run_digest(IN_WINDOW.replace(hour=7))
+
+        self.assertEqual(self.client.count("derive"), 1)
+
+    def test_the_action_engine_runs_on_a_run_that_sends_nothing(self):
+        self.seed_emission(YESTERDAY_EVENING)
+
+        self.run_digest(OUTSIDE_WINDOW)
+
+        self.assertEqual(self.emails, [])
+        self.assertEqual(len(self.actions()), 1)
+
+    def test_the_run_counts_the_changes_gate_two_found(self):
+        self.run_digest(IN_WINDOW)
+
+        self.assertEqual(self.last_run()["actions_changed"], 1)
+        self.assertEqual(self.last_run()["outcome"], "ok")
+
+    def test_an_action_past_its_date_is_expired_by_the_next_run(self):
+        self.run_digest(IN_WINDOW)
+        self.fetched = []
+
+        self.run_digest(IN_WINDOW + timedelta(days=40))
+
+        expired = self.actions()[0]
+        self.assertEqual(expired["state"], "expired")
+        self.assertEqual(expired["close_reason"], "expired_unheard")
+
+    def test_a_long_quiet_event_is_retired_by_the_sweep(self):
+        self.run_digest(IN_WINDOW)
+        self.fetched = []
+
+        self.run_digest(IN_WINDOW + timedelta(days=40))
+
+        self.assertEqual(self.events()[0]["state"], "dormant")
+
+    def test_the_derivation_is_asked_of_opus_whatever_the_digest_model_is(self):
+        self.run_digest(IN_WINDOW)
+
+        asked = self.client.kwargs_for("derive")
+        self.assertEqual([kwargs["model"] for kwargs in asked], [llm.OPUS])
+
+
+class ActionFailureTest(_DigestRun):
+    """An action engine that can take down the digest is worse than no action engine."""
+
+    def setUp(self):
+        super().setUp()
+        self.fetched = [_reported("a1"), _reported("a2")]
+        self.client = _FakeClient(
+            scores={"a1": True, "a2": False},
+            summaries={"a1": "Exploited in the wild."},
+            intro="One thing matters.",
+            extractions={"Title a1": _extraction()},
+            proposals={"Event behind Title a1": _proposals()},
+        )
+
+    def _broken_run(self, now=IN_WINDOW):
+        with patch(
+            "digest.actions.run",
+            side_effect=RuntimeError("the action engine fell over"),
+        ):
+            return self.run_digest(now)
+
+    def test_action_failure_does_not_prevent_digest(self):
+        code = self._broken_run()
+
+        _, html = self.only_email()
+        self.assertEqual(code, 0)
+        self.assertIn("Title a1", html)
+        self.assertIn("Exploited in the wild.", html)
+        self.assertEqual(self.articles()["a1"]["sent_at"], IN_WINDOW.isoformat())
+        self.assertEqual(self.last_run()["emitted"], 1)
+        self.assertIsNotNone(self.last_run()["finished_at"])
+
+    def test_a_failed_action_stage_makes_the_run_partial(self):
+        self._broken_run()
+
+        run = self.last_run()
+        self.assertEqual(run["outcome"], "partial")
+        self.assertEqual(run["actions_changed"], 0)
+        self.assertIsNone(run["error"])
+        self.assertIn("the action engine fell over", self.log_text)
+
+    def _write_then_raise(self, con, *args, **kwargs):
+        con.execute(
+            "INSERT INTO entities (entity_type, canonical_name, name_norm,"
+            " first_seen_at, last_seen_at) VALUES ('actor', 'Ghost', 'ghost', ?, ?)",
+            (IN_WINDOW.isoformat(), IN_WINDOW.isoformat()),
+        )
+
+        raise RuntimeError("the action engine fell over")
+
+    def test_a_half_written_action_stage_is_not_committed_by_the_email(self):
+        with patch("digest.actions.run", side_effect=self._write_then_raise):
+            code = self.run_digest(IN_WINDOW)
+
+        self.assertEqual(code, 0)
+        self.assertEqual(len(self.emails), 1)
+        self.assertEqual(self.last_run()["outcome"], "partial")
+        self.assertEqual(
+            self.rows("SELECT canonical_name FROM entities WHERE name_norm = 'ghost'"),
+            [],
+        )
+
+    def test_the_knowledge_base_still_reaches_the_events_table(self):
+        self._broken_run()
+
+        self.assertEqual([e["title"] for e in self.events()], ["Event behind Title a1"])
+
+
+class ReconcileTest(_DigestRun):
+    """The duplicate-event sweep is weekly by design, not four-hourly."""
+
+    def setUp(self):
+        super().setUp()
+        self.fetched = [
+            _article("a1", snippet=f"{CVE_SPAN}, says the vendor."),
+            _article("a2", snippet=f"{CVE_SPAN}, a second wire reports."),
+        ]
+        self.client = _FakeClient(
+            scores={"a1": True, "a2": True},
+            summaries={"a1": "Patch it today.", "a2": "Patch it today."},
+            extractions={
+                "Title a1": _extraction(
+                    entities=[_vulnerability()],
+                    facts=[
+                        extract.ExtractedFact(
+                            key="patch_status",
+                            value="patch_available",
+                            numeric=None,
+                            evidence=CVE_SPAN,
+                        )
+                    ],
+                ),
+                "Title a2": _extraction(
+                    "Title a2",
+                    entities=[_vulnerability()],
+                    facts=[
+                        extract.ExtractedFact(
+                            key="patch_status",
+                            value="patch_available",
+                            numeric=None,
+                            evidence=CVE_SPAN,
+                        )
+                    ],
+                ),
+            },
+            adjudication=resolve.Adjudication(
+                verdict="NEW",
+                event_id=None,
+                confidence=0.2,
+                reasoning="Nothing on file resembles this.",
+                evidence=SPAN,
+            ),
+        )
+
+    def _sweeps(self):
+        return self.rows(
+            "SELECT created_at FROM decision_log"
+            " WHERE method = ? ORDER BY decision_id",
+            parameters=(digest.RECONCILE_METHOD,),
+        )
+
+    def test_the_first_run_reconciles(self):
+        self.run_digest(IN_WINDOW)
+
+        self.assertEqual(
+            [row["created_at"] for row in self._sweeps()], [IN_WINDOW.isoformat()]
+        )
+
+    def test_the_next_run_four_hours_later_does_not_reconcile_again(self):
+        self.run_digest(IN_WINDOW)
+        self.fetched = []
+
+        self.run_digest(IN_WINDOW + timedelta(hours=4))
+
+        self.assertEqual(len(self._sweeps()), 1)
+
+    def test_the_sweep_comes_round_again_a_week_later(self):
+        self.run_digest(IN_WINDOW)
+        self.fetched = []
+
+        self.run_digest(IN_WINDOW + timedelta(days=7))
+
+        self.assertEqual(len(self._sweeps()), 2)
+
+    def test_the_interval_is_configurable(self):
+        self.cfg = _cfg(knowledge_base={"reconcile_days": 1})
+        self.run_digest(IN_WINDOW)
+        self.fetched = []
+
+        self.run_digest(IN_WINDOW + timedelta(days=1))
+
+        self.assertEqual(len(self._sweeps()), 2)
+
+    def test_a_due_sweep_asks_the_model_about_the_duplicate_pair(self):
+        self.run_digest(IN_WINDOW)
+
+        self.assertEqual(len(self.events()), 2)
+        self.assertEqual(self.client.count("reconcile"), 1)
+
+    def test_a_sweep_that_is_not_due_asks_the_model_nothing(self):
+        self.run_digest(IN_WINDOW)
+        self.fetched = []
+        self.client.calls.clear()
+
+        self.run_digest(IN_WINDOW + timedelta(hours=4))
+
+        self.assertEqual(self.client.count("reconcile"), 0)
+
+
+SENTINEL = "client-who-must-never-see-this@example.test"
+
+
+class _ShadowRun(_DigestRun):
+    """A run with --shadow, a client in email.to and the owner in email.urgent_to."""
+
+    def setUp(self):
+        super().setUp()
+        self.cfg = _cfg(
+            email={
+                "to": ["reader@example.test", SENTINEL],
+                "urgent_to": ["owner@example.test"],
+                "from": "digest@example.test",
+            }
+        )
+        self.brief_error = None
+        self.fetched = [_reported("a1")]
+        self.client = _FakeClient(
+            scores={"a1": True},
+            summaries={"a1": "Patch it today."},
+            intro="One vulnerability needs attention.",
+            actions=["Patch the appliance"],
+            extractions={"Title a1": _extraction()},
+            proposals={"Event behind Title a1": _proposals()},
+        )
+
+    def _send(self, cfg, subject, html):
+        if self.brief_error is not None and subject.startswith(brief.SHADOW_PREFIX):
+            raise self.brief_error
+
+        super()._send(cfg, subject, html)
+
+    def shadow_run(self, now=IN_WINDOW, extra=()):
+        return self.run_digest(now, argv=["--db", str(self.db), "--shadow", *extra])
+
+    def briefs(self):
+        return [call for call in self.sent if call["subject"].startswith("[SHADOW] ")]
+
+    def digests(self):
+        return [
+            call for call in self.sent if not call["subject"].startswith("[SHADOW]")
+        ]
+
+    def only_brief(self):
+        found = self.briefs()
+        self.assertEqual(len(found), 1, f"expected one brief, got {len(found)}")
+
+        return found[0]
+
+
+class ShadowLeakTest(_ShadowRun):
+    """PLAN section 8: clients see nothing. This is the acceptance criterion."""
+
+    def test_shadow_mode_never_reads_email_to(self):
+        self.shadow_run()
+
+        brief_call = self.only_brief()
+        self.assertEqual(brief_call["cfg"]["email"]["to"], ["owner@example.test"])
+        self.assertNotIn(SENTINEL, repr(brief_call["cfg"]))
+        self.assertNotIn(SENTINEL, brief_call["html"])
+        self.assertNotIn(SENTINEL, brief_call["subject"])
+
+    def test_no_client_address_reaches_the_brief_however_the_mailer_reads_it(self):
+        self.shadow_run()
+
+        self.assertNotIn("reader@example.test", repr(self.only_brief()["cfg"]))
+
+    def test_the_brief_is_sent_with_nothing_but_what_the_send_needs(self):
+        """Built from an allow-list, not narrowed from the client's own email block.
+
+        A config the brief inherits and edits leaks whatever key is added to
+        `email:` next; one assembled from the two fields a send needs cannot.
+        """
+        self.shadow_run()
+
+        outbound = self.only_brief()["cfg"]
+        self.assertEqual(sorted(outbound), ["email", "mailgun"])
+        self.assertEqual(sorted(outbound["email"]), ["from", "to"])
+
+    def test_the_owner_is_never_added_to_the_client_digest(self):
+        self.shadow_run()
+
+        digest_call = self.digests()[0]
+        self.assertEqual(
+            digest_call["cfg"]["email"]["to"], ["reader@example.test", SENTINEL]
+        )
+        self.assertNotIn("owner@example.test", repr(digest_call["cfg"]["email"]["to"]))
+
+    def test_both_emails_go_out_and_they_are_different_documents(self):
+        self.shadow_run()
+
+        self.assertEqual(len(self.sent), 2)
+        self.assertEqual(len(self.briefs()), 1)
+        self.assertEqual(len(self.digests()), 1)
+        self.assertNotEqual(self.briefs()[0]["html"], self.digests()[0]["html"])
+        self.assertIn("Title a1", self.digests()[0]["html"])
+        self.assertNotIn("Apply FortiOS 7.4.7 or later", self.digests()[0]["html"])
+
+    def test_without_the_flag_no_brief_is_sent_at_all(self):
+        self.run_digest(IN_WINDOW)
+
+        self.assertEqual(self.briefs(), [])
+        self.assertEqual(len(self.sent), 1)
+
+
+class ShadowSenderTest(_ShadowRun):
+    """The brief has to reach Mailgun with a sender, whatever config.yaml omits."""
+
+    def setUp(self):
+        super().setUp()
+        self.cfg = _cfg(
+            email={"to": ["reader@example.test"], "urgent_to": ["owner@example.test"]}
+        )
+        self.posted = []
+
+    def _send(self, cfg, subject, html):
+        """Deliver through the real mailer, so the wire values are the ones asserted."""
+        with patch("mailer.send_one", side_effect=self._send_one):
+            mailer.send_digest(cfg, subject, html)
+
+        super()._send(cfg, subject, html)
+
+    def _send_one(self, api_key, domain, from_addr, to_addr, subject, html):
+        self.posted.append({"from": from_addr, "to": to_addr, "subject": subject})
+
+    def test_owner_only_omits_a_from_address_that_is_not_configured(self):
+        """A key present and None defeats the mailer's own default; an absent one does not."""
+        owner_cfg = digest._owner_only(self.cfg, ["owner@example.test"])
+
+        self.assertEqual(owner_cfg["email"], {"to": ["owner@example.test"]})
+
+    def test_a_config_without_a_from_address_still_sends_the_brief(self):
+        self.shadow_run()
+
+        posted = [
+            call
+            for call in self.posted
+            if call["subject"].startswith(brief.SHADOW_PREFIX)
+        ]
+        self.assertEqual(len(posted), 1)
+        self.assertEqual(posted[0]["from"], "digest@mail.example.test")
+        self.assertEqual(posted[0]["to"], "owner@example.test")
+
+
+class ShadowBriefTest(_ShadowRun):
+    """What the brief says, and when it says nothing."""
+
+    def test_an_action_created_this_run_is_in_the_brief(self):
+        self.shadow_run()
+
+        brief_call = self.only_brief()
+        self.assertIn("Apply FortiOS 7.4.7 or later", brief_call["html"])
+        self.assertIn(
+            "0 now, 0 this week, 1 this month, 0 watch", brief_call["subject"]
+        )
+        self.assertIn("2026-09-07", brief_call["subject"])
+
+    def test_an_unchanged_action_reaches_neither_email(self):
+        self.shadow_run()
+        self.sent = []
+        self.emails = []
+        self.fetched = []
+
+        self.shadow_run(IN_WINDOW + timedelta(days=1))
+
+        self.assertEqual(len(self.actions()), 1)
+        self.assertNotIn("Apply FortiOS 7.4.7 or later", self.only_brief()["html"])
+        self.assertIn(brief.QUIET_LINE, self.only_brief()["html"])
+
+    def test_a_quiet_brief_is_still_sent(self):
+        self.fetched = []
+
+        self.shadow_run()
+
+        self.assertEqual(len(self.briefs()), 1)
+        self.assertIn(brief.QUIET_LINE, self.only_brief()["html"])
+
+    def test_the_brief_carries_todays_numbers_not_an_unmeasured_day(self):
+        self.shadow_run()
+
+        html = self.only_brief()["html"]
+        self.assertIn("articles_fetched today=1.0", html)
+        self.assertIn("articles_relevant today=1.0", html)
+        self.assertIn("actions_opened today=1.0", html)
+        self.assertNotIn("articles_fetched today=n/a", html)
+
+    def test_an_action_opened_on_a_silent_run_reaches_the_next_brief(self):
+        self.run_digest(OUTSIDE_WINDOW)
+        self.assertEqual(len(self.actions()), 1)
+        self.assertEqual(self.briefs(), [])
+        self.fetched = []
+
+        self.shadow_run(IN_WINDOW + timedelta(days=1))
+
+        self.assertIn("Apply FortiOS 7.4.7 or later", self.only_brief()["html"])
+
+    def test_an_action_already_briefed_is_not_briefed_again(self):
+        self.shadow_run()
+        briefed = self.actions()[0]
+        self.sent = []
+        self.emails = []
+        self.fetched = []
+
+        self.shadow_run(IN_WINDOW + timedelta(days=1))
+
+        self.assertEqual(briefed["emit_count"], 1)
+        self.assertEqual(briefed["first_emitted_at"], IN_WINDOW.isoformat())
+        self.assertIsNotNone(briefed["next_surface_at"])
+        self.assertEqual(self.actions()[0]["emit_count"], 1)
+        self.assertNotIn("Apply FortiOS 7.4.7 or later", self.only_brief()["html"])
+
+    def test_an_action_comes_back_when_its_ageing_checkpoint_falls_due(self):
+        self.shadow_run()
+        self.sent = []
+        self.emails = []
+        self.fetched = []
+
+        self.shadow_run(IN_WINDOW + timedelta(days=3))
+
+        self.assertIn("Still open", self.only_brief()["html"])
+        self.assertIn("Apply FortiOS 7.4.7 or later", self.only_brief()["html"])
+
+    def test_the_ladder_advances_so_the_same_action_is_not_repeated_daily(self):
+        """`touch_emitted` has to run for an ageing change too.
+
+        Skipping it leaves `emit_count` and `next_surface_at` where they were, and the
+        checkpoint stays due: the same action then appears in "Still open" every single
+        morning, which is the newsletter Gate 2 exists to prevent.
+        """
+        self.shadow_run()
+        self.fetched = []
+        self.shadow_run(IN_WINDOW + timedelta(days=3))
+        self.assertEqual(self.actions()[0]["emit_count"], 2)
+        self.sent = []
+        self.emails = []
+
+        self.shadow_run(IN_WINDOW + timedelta(days=4))
+
+        html = self.only_brief()["html"]
+        self.assertNotIn("Apply FortiOS 7.4.7 or later", html)
+        self.assertIn(brief.QUIET_LINE, html)
+        self.assertEqual(self.actions()[0]["emit_count"], 2)
+        self.assertEqual(
+            self.actions()[0]["next_surface_at"],
+            (IN_WINDOW + timedelta(days=10)).isoformat(),
+        )
+
+    def test_an_expired_action_is_reported_as_silence_not_as_a_closure(self):
+        self.shadow_run()
+        self.sent = []
+        self.emails = []
+        self.fetched = []
+
+        self.shadow_run(IN_WINDOW + timedelta(days=40))
+
+        self.assertIn("Expired unactioned", self.only_brief()["html"])
+        self.assertIn("Apply FortiOS 7.4.7 or later", self.only_brief()["html"])
+
+
+class ShadowSnoozeTest(_ShadowRun):
+    """A deferral the reader made by hand has to survive the next morning's Gate 2."""
+
+    def _snooze(self, action_id, days, now):
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            with patch("kb._now", return_value=now):
+                code = kb.main(
+                    [
+                        "actions",
+                        "--db",
+                        str(self.db),
+                        "snooze",
+                        str(action_id),
+                        str(days),
+                    ]
+                )
+
+        self.assertEqual(code, 0, err.getvalue())
+
+        return self.actions()[0]["next_surface_at"]
+
+    def test_an_action_snoozed_before_it_was_ever_briefed_is_not_announced_as_new(self):
+        """`_last_seen` drops every action with `emit_count` 0, so a state a human
+        moved read as one nobody had ever seen: Gate 2 called it created, the brief
+        printed it under Now the morning after the reader deferred it for a month,
+        and `touch_emitted` then overwrote the wake date with the day-3 rung.
+        """
+        self.run_digest(OUTSIDE_WINDOW)
+        self.assertEqual(self.actions()[0]["emit_count"], 0)
+        wake = self._snooze(self.actions()[0]["action_id"], 30, OUTSIDE_WINDOW)
+        self.fetched = []
+
+        self.shadow_run(IN_WINDOW + timedelta(days=1))
+
+        html = self.only_brief()["html"]
+        self.assertNotIn("Apply FortiOS 7.4.7 or later", html)
+        self.assertIn(brief.QUIET_LINE, html)
+        self.assertEqual(self.actions()[0]["state"], "snoozed")
+        self.assertEqual(self.actions()[0]["next_surface_at"], wake)
+        self.assertEqual(self.actions()[0]["emit_count"], 0)
+
+
+class ShadowDegradedTest(_ShadowRun):
+    """A brief about a run whose action stage died must not claim the ledger was still."""
+
+    def _broken_run(self, now=IN_WINDOW):
+        with patch(
+            "digest.actions.run",
+            side_effect=RuntimeError("the action engine fell over"),
+        ):
+            return self.shadow_run(now)
+
+    def test_a_brief_after_a_failed_action_stage_does_not_claim_a_quiet_ledger(self):
+        """`actions.run` commits after each proposal lands, so rows survive a later
+        failure inside the stage — and `_Actions(ok=False)` carries empty lists, which
+        `brief.assemble` reads as "nothing changed"."""
+        self._broken_run()
+
+        html = self.only_brief()["html"]
+        self.assertNotIn(brief.QUIET_LINE, html)
+        self.assertIn(brief.DEGRADED_LINE, html)
+
+    def test_the_subject_says_the_brief_is_incomplete(self):
+        self._broken_run()
+
+        self.assertIn(brief.DEGRADED_MARK, self.only_brief()["subject"])
+
+    def test_a_healthy_run_says_nothing_about_being_incomplete(self):
+        self.shadow_run()
+
+        self.assertNotIn(brief.DEGRADED_LINE, self.only_brief()["html"])
+        self.assertNotIn(brief.DEGRADED_MARK, self.only_brief()["subject"])
+
+
+class ShadowExpiryTest(_ShadowRun):
+    """An expiry is the one signal only the brief can carry, so it must survive the run."""
+
+    def _expire_on_a_silent_run(self):
+        """Let the action expire on a run the schedule refuses a brief on."""
+        self.shadow_run()
+        self.sent = []
+        self.emails = []
+        self.fetched = []
+        expiry_day = IN_WINDOW + timedelta(days=40)
+        self.seed_emission(expiry_day)
+        self.shadow_run(expiry_day + timedelta(hours=3))
+
+        self.assertEqual(self.actions()[0]["state"], "expired")
+        self.assertEqual(self.briefs(), [])
+
+        return expiry_day
+
+    def test_an_expiry_on_a_run_that_sent_no_brief_reaches_the_next_one(self):
+        """`actions.expire` reports only what it expired on this run, and commits it.
+
+        The next run finds nothing left to expire, and the BEFORE snapshot is taken
+        after the sweep on purpose, so Gate 2 has nothing to say either — the advice
+        nobody acted on was reported nowhere at all.
+        """
+        expiry_day = self._expire_on_a_silent_run()
+
+        self.shadow_run(expiry_day + timedelta(days=1))
+
+        self.assertIn("Expired unactioned", self.only_brief()["html"])
+        self.assertIn("Apply FortiOS 7.4.7 or later", self.only_brief()["html"])
+
+    def test_an_expiry_already_reported_is_not_reported_again(self):
+        expiry_day = self._expire_on_a_silent_run()
+        self.shadow_run(expiry_day + timedelta(days=1))
+        self.sent = []
+        self.emails = []
+
+        self.shadow_run(expiry_day + timedelta(days=2))
+
+        self.assertNotIn("Expired unactioned", self.only_brief()["html"])
+        self.assertIn(brief.QUIET_LINE, self.only_brief()["html"])
+
+    def test_an_expiry_is_reported_once_and_never_also_as_a_closure(self):
+        """The BEFORE snapshot is taken after `actions.expire` on purpose.
+
+        Taken one line earlier the action is `open` in BEFORE and `expired` in AFTER,
+        so Gate 2 also calls it closed, and one brief carries the same action twice
+        under two framings — "you can stop watching" and "nobody acted on it".
+        """
+        self.shadow_run()
+        self.sent = []
+        self.emails = []
+        self.fetched = []
+
+        self.shadow_run(IN_WINDOW + timedelta(days=40))
+
+        html = self.only_brief()["html"]
+        self.assertIn("Expired unactioned", html)
+        self.assertNotIn("You can stop watching", html)
+        self.assertEqual(html.count("Apply FortiOS 7.4.7 or later"), 1)
+
+    def test_an_expiry_lost_to_an_undelivered_brief_comes_back(self):
+        self.shadow_run()
+        self.sent = []
+        self.emails = []
+        self.fetched = []
+        expiry_day = IN_WINDOW + timedelta(days=40)
+        self.brief_error = SendError("mailgun refused the brief")
+        self.shadow_run(expiry_day)
+        self.brief_error = None
+        self.sent = []
+        self.emails = []
+
+        self.shadow_run(expiry_day + timedelta(days=1))
+
+        self.assertIn("Expired unactioned", self.only_brief()["html"])
+
+
+class ShadowTimingTest(_ShadowRun):
+    """Gate 2 decides what the brief says; the emission window decides when."""
+
+    def test_the_brief_waits_for_the_morning_window(self):
+        self.seed_emission(YESTERDAY_EVENING)
+
+        self.shadow_run(OUTSIDE_WINDOW)
+
+        self.assertEqual(self.sent, [])
+        self.assertEqual(len(self.actions()), 1)
+
+    def test_a_dry_run_with_shadow_sends_neither_email(self):
+        code = self.shadow_run(extra=["--dry-run"])
+
+        self.assertEqual(code, 0)
+        self.assertEqual(self.sent, [])
+        self.assertEqual(self.actions()[0]["emit_count"], 0)
+
+    def test_a_quiet_day_sends_one_brief_however_often_cron_runs(self):
+        """`_emit` records no emission when there is nothing to send, so the schedule
+        never re-arms: on the documented cron a feed with no news answered in_window
+        twice and recovery_max_silence three times, and mailed the owner the same
+        quiet brief five times before lunch."""
+        self.shadow_run()
+        self.sent = []
+        self.emails = []
+        self.fetched = []
+        quiet_day = IN_WINDOW + timedelta(days=1)
+
+        for hour in (0, 4, 8, 12, 16, 20):
+            self.shadow_run(quiet_day.replace(hour=hour))
+
+        self.assertEqual(len(self.briefs()), 1)
+
+    def test_a_second_brief_is_sent_the_next_morning(self):
+        self.shadow_run()
+        self.sent = []
+        self.emails = []
+        self.fetched = []
+
+        self.shadow_run(IN_WINDOW + timedelta(days=1))
+        self.shadow_run(IN_WINDOW + timedelta(days=2))
+
+        self.assertEqual(len(self.briefs()), 2)
+
+    def test_the_brief_goes_out_even_when_the_digest_has_nothing_to_send(self):
+        self.client = _FakeClient(
+            scores={"a1": False},
+            extractions={"Title a1": _extraction()},
+            proposals={"Event behind Title a1": _proposals()},
+        )
+
+        self.shadow_run()
+
+        self.assertEqual(self.digests(), [])
+        self.assertEqual(len(self.briefs()), 1)
+
+
+class ShadowRecipientTest(_ShadowRun):
+    """A brief with nowhere owner-only to go is not sent to the client instead."""
+
+    def test_a_missing_urgent_to_sends_no_brief(self):
+        self.cfg = _cfg(email={"to": [SENTINEL]})
+
+        self.shadow_run()
+
+        self.assertEqual(self.briefs(), [])
+        self.assertNotIn(SENTINEL, repr([call["subject"] for call in self.sent]))
+        self.assertIn("urgent_to", self.log_text)
+
+    def test_an_empty_urgent_to_sends_no_brief(self):
+        self.cfg = _cfg(email={"to": [SENTINEL], "urgent_to": []})
+
+        self.shadow_run()
+
+        self.assertEqual(self.briefs(), [])
+        self.assertIn("urgent_to", self.log_text)
+
+    def test_a_brief_with_no_recipients_still_lets_the_digest_out(self):
+        self.cfg = _cfg(email={"to": ["reader@example.test"]})
+
+        code = self.shadow_run()
+
+        self.assertEqual(code, 0)
+        self.assertEqual(len(self.digests()), 1)
+        self.assertEqual(self.last_run()["outcome"], "ok")
+
+    def test_a_single_urgent_address_is_accepted_as_a_string(self):
+        self.cfg = _cfg(
+            email={"to": ["reader@example.test"], "urgent_to": "owner@example.test"}
+        )
+
+        self.shadow_run()
+
+        self.assertEqual(
+            self.only_brief()["cfg"]["email"]["to"], ["owner@example.test"]
+        )
+
+
+class ShadowFailureTest(_ShadowRun):
+    """The brief is never allowed to cost the reader the ordinary digest."""
+
+    def test_a_brief_that_cannot_be_delivered_leaves_the_digest_sent(self):
+        self.brief_error = SendError("mailgun refused the brief")
+
+        code = self.shadow_run()
+
+        self.assertEqual(code, 0)
+        self.assertEqual(len(self.digests()), 1)
+        self.assertEqual(self.last_run()["outcome"], "ok")
+        self.assertIn("mailgun refused the brief", self.log_text)
+
+    def test_an_undelivered_brief_is_offered_again_the_next_morning(self):
+        self.brief_error = SendError("mailgun refused the brief")
+        self.shadow_run()
+        self.brief_error = None
+        self.fetched = []
+        self.shadow_run(IN_WINDOW + timedelta(days=1))
+
+        self.assertIn("Apply FortiOS 7.4.7 or later", self.only_brief()["html"])
+
+    def test_a_brief_that_will_not_render_still_leaves_the_digest_sent(self):
+        with patch(
+            "digest.brief.render_html", side_effect=RuntimeError("the brief fell over")
+        ):
+            code = self.shadow_run()
+
+        self.assertEqual(code, 0)
+        self.assertEqual(len(self.digests()), 1)
+        self.assertEqual(self.last_run()["outcome"], "partial")
+        self.assertIn("the brief fell over", self.log_text)
+
+
+class MetricsTest(_DigestRun):
+    """The daily rollup is what makes a baseline possible in a fortnight."""
+
+    def setUp(self):
+        super().setUp()
+        self.fetched = [_reported("a1"), _reported("a2")]
+        self.client = _FakeClient(
+            scores={"a1": True, "a2": False},
+            summaries={"a1": "Patch it today."},
+            extractions={"Title a1": _extraction()},
+            proposals={"Event behind Title a1": _proposals()},
+        )
+
+    def aggregate(self, day="2026-09-07"):
+        rows = {(row["day"], row["category"]): row for row in self.metrics()}
+
+        return rows[(day, stats.AGGREGATE_CATEGORY)]
+
+    def test_a_run_records_the_day_it_ran(self):
+        self.run_digest(IN_WINDOW)
+
+        row = self.aggregate()
+        self.assertEqual(row["articles_fetched"], 2)
+        self.assertEqual(row["articles_new"], 2)
+        self.assertEqual(row["articles_relevant"], 1)
+        self.assertEqual(row["events_created"], 1)
+        self.assertEqual(row["developments_material"], 1)
+        self.assertEqual(row["actions_opened"], 1)
+        self.assertEqual(row["actions_open_total"], 1)
+        self.assertEqual(row["actions_closed"], 0)
+        self.assertEqual(row["actions_escalated"], 0)
+
+    def test_metrics_are_recorded_on_a_run_that_sends_nothing(self):
+        self.seed_emission(YESTERDAY_EVENING)
+
+        self.run_digest(OUTSIDE_WINDOW)
+
+        self.assertEqual(self.emails, [])
+        self.assertEqual(self.aggregate()["articles_fetched"], 2)
+        self.assertEqual(self.aggregate()["actions_opened"], 1)
+
+    def test_the_days_counters_cover_every_run_of_the_day(self):
+        self.run_digest(IN_WINDOW)
+        self.fetched = [_reported("a3")]
+
+        self.run_digest(IN_WINDOW.replace(hour=7))
+
+        self.assertEqual(self.aggregate()["articles_fetched"], 3)
+        self.assertEqual(self.aggregate()["articles_new"], 3)
+
+    def test_an_expired_action_leaves_the_open_total(self):
+        self.run_digest(IN_WINDOW)
+        self.fetched = []
+
+        self.run_digest(IN_WINDOW + timedelta(days=40))
+
+        later = "2026-10-17"
+        self.assertEqual(self.aggregate(later)["actions_open_total"], 0)
+        self.assertEqual(self.aggregate(later)["actions_closed"], 1)
+
+    def test_a_run_that_could_not_record_its_metrics_is_partial(self):
+        with patch(
+            "digest.stats.record_day", side_effect=RuntimeError("the rollup fell over")
+        ):
+            code = self.run_digest(IN_WINDOW)
+
+        self.assertEqual(code, 0)
+        self.assertEqual(len(self.emails), 1)
+        self.assertEqual(self.last_run()["outcome"], "partial")
+        self.assertIn("the rollup fell over", self.log_text)
+
+
+class _KnownCVERun(_DigestRun):
+    """A run whose knowledge base already trusts one CVE, so two articles meet on it."""
+
+    def setUp(self):
+        super().setUp()
+        self._seed_known_cve()
+        self.fetched = [_article("a1", snippet=f"{CVE_SPAN}, says the vendor.")]
+        self.client = _FakeClient(
+            scores={"a1": True},
+            summaries={"a1": "Patch it today."},
+            extractions={"Title a1": _patched(entities=[_vulnerability(), _vendor()])},
+            proposals={"Event behind Title a1": _proposals()},
+        )
+
+    def _seed_known_cve(self):
+        """A CVE the knowledge base already trusts, so both articles reach one event.
+
+        A provisional entity is kept out of candidate generation on purpose, and two
+        articles from one source never promote one. Seeding it confirmed is what lets
+        this test be about escalation rather than about entity promotion.
+        """
+        con = self._open()
+        try:
+            store.migrate(con)
+            stamp = IN_WINDOW.isoformat()
+            cur = con.execute(
+                "INSERT INTO entities (entity_type, canonical_name, name_norm, status,"
+                " first_seen_at, last_seen_at)"
+                " VALUES ('vulnerability', 'CVE-2026-1111', 'cve 2026 1111',"
+                " 'confirmed', ?, ?)",
+                (stamp, stamp),
+            )
+            con.execute(
+                "INSERT INTO vulnerabilities (entity_id, cve_id) VALUES (?, ?)",
+                (cur.lastrowid, "CVE-2026-1111"),
+            )
+            con.commit()
+        finally:
+            con.close()
+
+
+class EscalationTest(_KnownCVERun):
+    """An event whose facts worsened lifts the advice already standing on it."""
+
+    def _exploit_run_with_shadow(self, now):
+        return self._exploit_run(now, ["--db", str(self.db), "--shadow"])
+
+    def _exploit_run(self, now, argv=None):
+        self.fetched = [_article("a2", snippet=f"{CVE_SPAN}, now exploited.")]
+        self.client = _FakeClient(
+            scores={"a2": True},
+            summaries={"a2": "Exploited in the wild."},
+            adjudication=resolve.Adjudication(
+                verdict="MATCH",
+                event_id=self.events()[0]["event_id"],
+                confidence=0.95,
+                reasoning="The same CVE, a week on.",
+                evidence=CVE_SPAN,
+            ),
+            extractions={
+                "Title a2": _patched(
+                    "Title a2",
+                    development_type="exploitation_status_change",
+                    entities=[_vulnerability(), _vendor()],
+                    facts=[
+                        extract.ExtractedFact(
+                            key="exploitation_status",
+                            value="exploited_in_wild",
+                            numeric=None,
+                            evidence=CVE_SPAN,
+                        )
+                    ],
+                )
+            },
+        )
+
+        return self.run_digest(now, argv)
+
+    def test_the_standing_action_is_lifted_to_now(self):
+        self.run_digest(IN_WINDOW)
+        self.assertEqual(self.actions()[0]["urgency"], "this_month")
+
+        self._exploit_run(IN_WINDOW + timedelta(days=1))
+
+        self.assertEqual(len(self.events()), 1)
+        self.assertEqual(self.actions()[0]["urgency"], "now")
+
+    def test_the_escalation_is_counted_against_the_day(self):
+        self.run_digest(IN_WINDOW, ["--db", str(self.db), "--shadow"])
+
+        self._exploit_run(IN_WINDOW + timedelta(days=1))
+
+        rows = {(row["day"], row["category"]): row for row in self.metrics()}
+        self.assertEqual(
+            rows[("2026-09-08", stats.AGGREGATE_CATEGORY)]["actions_escalated"], 1
+        )
+
+    def test_the_brief_reports_the_escalation_the_reader_already_knew_about(self):
+        self.run_digest(IN_WINDOW, ["--db", str(self.db), "--shadow"])
+        self.sent = []
+        self.emails = []
+
+        self._exploit_run_with_shadow(IN_WINDOW + timedelta(days=1))
+
+        html = [call for call in self.sent if call["subject"].startswith("[SHADOW]")][0]
+        self.assertIn(brief.ESCALATED_PREFIX, html["html"])
+        self.assertIn("1 now, 0 this week, 0 this month, 0 watch", html["subject"])
+
+    def test_an_escalation_on_a_run_that_sends_no_brief_reaches_the_next_one(self):
+        """Gate 2's delta is run-local, and only one run a day can carry a brief.
+
+        On the documented cron five escalations in six therefore landed on a run that
+        threw the delta away, and the next morning's BEFORE snapshot already held the
+        new urgency — so an act-today escalation was announced nowhere at all.
+        """
+        self.run_digest(IN_WINDOW, ["--db", str(self.db), "--shadow"])
+        self.sent = []
+        self.emails = []
+        second_day = IN_WINDOW + timedelta(days=1)
+        self.seed_emission(second_day)
+        self._exploit_run_with_shadow(second_day + timedelta(hours=7))
+
+        self.assertEqual(self.actions()[0]["urgency"], "now")
+        self.assertEqual(
+            [call for call in self.sent if call["subject"].startswith("[SHADOW]")], []
+        )
+        self.fetched = []
+        self.client = _FakeClient()
+
+        self.run_digest(
+            second_day + timedelta(days=1), ["--db", str(self.db), "--shadow"]
+        )
+
+        html = [call for call in self.sent if call["subject"].startswith("[SHADOW]")][
+            0
+        ]["html"]
+        self.assertIn("Still open", html)
+        self.assertIn("Apply FortiOS 7.4.7 or later", html)
+        self.assertIn("open, now", html)
+
+    def test_an_escalation_the_reader_has_seen_is_counted_once(self):
+        self.run_digest(IN_WINDOW, ["--db", str(self.db), "--shadow"])
+        self._exploit_run(IN_WINDOW + timedelta(days=1))
+        self.fetched = []
+
+        self.run_digest(IN_WINDOW + timedelta(days=1, hours=4))
+
+        rows = {(row["day"], row["category"]): row for row in self.metrics()}
+        self.assertEqual(
+            rows[("2026-09-08", stats.AGGREGATE_CATEGORY)]["actions_escalated"], 1
+        )
+
+
+class LifecycleTest(_KnownCVERun):
+    """The event state machine has to run in the pipeline, not only in its own tests."""
+
+    def _correction_run(self, now, argv=None):
+        self.fetched = [_article("a2", snippet=f"{CVE_SPAN}, in error.")]
+        self.client = _FakeClient(
+            scores={"a2": True},
+            summaries={"a2": "The advisory was withdrawn."},
+            adjudication=resolve.Adjudication(
+                verdict="MATCH",
+                event_id=self.events()[0]["event_id"],
+                confidence=0.95,
+                reasoning="The same CVE, withdrawn.",
+                evidence=CVE_SPAN,
+            ),
+            extractions={
+                "Title a2": _patched(
+                    "Title a2",
+                    development_type="correction",
+                    entities=[_vulnerability(), _vendor()],
+                    facts=[],
+                )
+            },
+        )
+
+        return self.run_digest(now, argv)
+
+    def test_a_correction_retracts_the_event(self):
+        """`events.apply_state` had no production caller, so no event ever left the
+        state it was created in and `close_for_event` could never fire."""
+        self.run_digest(IN_WINDOW)
+
+        self._correction_run(IN_WINDOW + timedelta(days=1))
+
+        self.assertEqual(len(self.events()), 1)
+        self.assertEqual(self.events()[0]["state"], "retracted")
+
+    def test_a_retracted_event_closes_the_advice_standing_on_it(self):
+        self.run_digest(IN_WINDOW)
+        self.assertEqual(self.actions()[0]["state"], "open")
+
+        self._correction_run(IN_WINDOW + timedelta(days=1))
+
+        self.assertEqual(self.actions()[0]["state"], "completed")
+        self.assertEqual(self.actions()[0]["close_reason"], "event_retracted")
+
+    def test_the_brief_tells_the_reader_they_can_stop_watching(self):
+        self.run_digest(IN_WINDOW, ["--db", str(self.db), "--shadow"])
+        self.sent = []
+        self.emails = []
+
+        self._correction_run(
+            IN_WINDOW + timedelta(days=1), ["--db", str(self.db), "--shadow"]
+        )
+
+        html = [call for call in self.sent if call["subject"].startswith("[SHADOW]")][
+            0
+        ]["html"]
+        self.assertIn("Closed", html)
+        self.assertIn("You can stop watching: Apply FortiOS 7.4.7 or later", html)
+
+
+class AggregateRepairTest(_DigestRun):
+    """A v2 database was seeded without its '*' rows; the baseline cannot see past that."""
+
+    def _seed_without_aggregate(self):
+        con = self._open()
+        try:
+            store.migrate(con)
+            con.execute("DELETE FROM daily_metrics")
+            con.execute(
+                "INSERT INTO daily_metrics (day, category, articles_relevant,"
+                " computed_at) VALUES ('2026-08-01', 'Security', 3, 'seeded')"
+            )
+            con.execute(
+                "INSERT INTO daily_metrics (day, category, articles_relevant,"
+                " computed_at) VALUES ('2026-08-01', 'Technology', 2, 'seeded')"
+            )
+            con.execute(
+                "INSERT INTO daily_metrics (day, category, articles_relevant,"
+                " computed_at) VALUES ('2026-08-02', 'Security', 7, 'seeded')"
+            )
+            con.commit()
+        finally:
+            con.close()
+
+    def test_a_seeded_day_without_its_aggregate_is_repaired_at_startup(self):
+        self._seed_without_aggregate()
+
+        self.run_digest(IN_WINDOW)
+
+        aggregates = {
+            row["day"]: row["articles_relevant"]
+            for row in self.metrics()
+            if row["category"] == stats.AGGREGATE_CATEGORY
+        }
+        self.assertEqual(aggregates["2026-08-01"], 5)
+        self.assertEqual(aggregates["2026-08-02"], 7)
+
+    def test_repairing_a_database_that_is_already_whole_changes_nothing(self):
+        self._seed_without_aggregate()
+        self.run_digest(IN_WINDOW)
+        before = self.metrics()
+
+        self.run_digest(IN_WINDOW.replace(hour=7))
+
+        repaired = [row for row in self.metrics() if row["day"] < "2026-09-07"]
+        self.assertEqual(repaired, [row for row in before if row["day"] < "2026-09-07"])
+
+    def test_a_repair_that_fails_still_lets_the_digest_out(self):
+        self._seed_without_aggregate()
+        self.fetched = [_article("a1")]
+        self.client = _FakeClient(
+            scores={"a1": True}, summaries={"a1": "Patch it today."}
+        )
+
+        with patch("digest.stats.METRICS", ("no_such_column",)):
+            code = self.run_digest(IN_WINDOW)
+
+        self.assertEqual(code, 0)
+        self.assertEqual(len(self.emails), 1)
+        self.assertIn("backfill", self.log_text)
+
+    def test_a_day_that_already_has_its_aggregate_does_not_stop_the_others(self):
+        self._seed_without_aggregate()
+        con = self._open()
+        try:
+            con.execute(
+                "INSERT INTO daily_metrics (day, category, articles_relevant,"
+                " computed_at) VALUES ('2026-08-01', '*', 5, 'already whole')"
+            )
+            con.commit()
+        finally:
+            con.close()
+
+        self.run_digest(IN_WINDOW)
+
+        aggregates = {
+            row["day"]: row["articles_relevant"]
+            for row in self.metrics()
+            if row["category"] == stats.AGGREGATE_CATEGORY
+        }
+        self.assertEqual(aggregates["2026-08-01"], 5)
+        self.assertEqual(aggregates["2026-08-02"], 7)
+
+    def test_the_repair_leaves_an_aggregate_it_did_not_write_alone(self):
+        self._seed_without_aggregate()
+        con = self._open()
+        try:
+            con.execute(
+                "INSERT INTO daily_metrics (day, category, articles_relevant,"
+                " computed_at) VALUES ('2026-08-01', '*', 99, 'by hand')"
+            )
+            con.commit()
+        finally:
+            con.close()
+
+        self.run_digest(IN_WINDOW)
+
+        kept = [
+            row
+            for row in self.metrics()
+            if row["day"] == "2026-08-01" and row["category"] == "*"
+        ]
+        self.assertEqual([row["articles_relevant"] for row in kept], [99])
+
+
+class InvisibilityTest(_DigestRun):
+    """Phases 2 and 3 are invisible: nothing they build may reach the client email."""
+
+    def _email_from(self, db_name, extractions, proposals=None, argv=None):
         self.db = self.tmpdir / db_name
         self.emails = []
+        self.sent = []
         self.fetched = [_reported("a1"), _reported("a2")]
         self.fetcher = _FakeFetcher()
         self.client = _FakeClient(
@@ -1504,23 +2791,61 @@ class InvisibilityTest(_DigestRun):
             intro="Two things.",
             actions=["Patch the appliance"],
             extractions=extractions,
+            proposals=proposals,
         )
 
         with patch("templates.datetime", _FrozenClock):
-            self.run_digest(IN_WINDOW)
+            self.run_digest(IN_WINDOW, argv)
 
-        return self.only_email()[1]
+        digests = [
+            call for call in self.sent if not call["subject"].startswith("[SHADOW]")
+        ]
+        self.assertEqual(len(digests), 1, "expected exactly one client digest")
+
+        return digests[0]["html"]
+
+    def _both_extractions(self):
+        return {"Title a1": _extraction(), "Title a2": _extraction("Title a2")}
 
     def test_a_populated_knowledge_base_produces_the_same_email_as_an_empty_one(self):
-        populated = self._email_from(
-            "with-kb.db",
-            {"Title a1": _extraction(), "Title a2": _extraction("Title a2")},
-        )
+        populated = self._email_from("with-kb.db", self._both_extractions())
         empty = self._email_from("without-kb.db", {})
 
         self.assertEqual(len(self.events(self.tmpdir / "with-kb.db")), 2)
         self.assertEqual(self.events(self.tmpdir / "without-kb.db"), [])
         self.assertEqual(populated, empty)
+
+    def test_a_populated_action_ledger_produces_the_same_email_as_an_empty_one(self):
+        populated = self._email_from(
+            "with-actions.db",
+            self._both_extractions(),
+            proposals={
+                "Event behind Title a1": _proposals(),
+                "Event behind Title a2": _proposals(
+                    _proposal(text="Restrict SSL-VPN to known sources")
+                ),
+            },
+        )
+        empty = self._email_from("without-actions.db", {})
+
+        self.assertEqual(len(self.actions(self.tmpdir / "with-actions.db")), 2)
+        self.assertEqual(self.actions(self.tmpdir / "without-actions.db"), [])
+        self.assertEqual(populated, empty)
+
+    def test_shadow_mode_leaves_the_client_email_byte_identical(self):
+        shadowed = self._email_from(
+            "shadowed.db",
+            self._both_extractions(),
+            proposals={"Event behind Title a1": _proposals()},
+            argv=["--db", str(self.tmpdir / "shadowed.db"), "--shadow"],
+        )
+        briefs = [call for call in self.sent if call["subject"].startswith("[SHADOW]")]
+        plain = self._email_from("plain.db", self._both_extractions())
+
+        self.assertEqual(len(briefs), 1, "the shadow run sent no brief to compare with")
+        self.assertIn("Apply FortiOS 7.4.7 or later", briefs[0]["html"])
+        self.assertEqual(len(self.actions(self.tmpdir / "shadowed.db")), 1)
+        self.assertEqual(shadowed, plain)
 
 
 class SelectTest(unittest.TestCase):

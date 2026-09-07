@@ -790,7 +790,9 @@ def _apply_one(
     return _Landed(action_id, created=True, replaced=replaced)
 
 
-def _escalate(con: sqlite3.Connection, ids: list[int], urgency: str) -> None:
+def _escalate(
+    con: sqlite3.Connection, ids: list[int], urgency: str, now: datetime
+) -> None:
     """Lift every live action of the event to the urgency its facts now imply.
 
     Urgency is derived from the event's facts and severity, so it belongs to the
@@ -799,6 +801,13 @@ def _escalate(con: sqlite3.Connection, ids: list[int], urgency: str) -> None:
     more urgent, including the ones nobody re-proposed. It only ever rises —
     `urgency.is_escalation` decides — because a fact ledger that has gone quiet is
     not evidence that the danger receded.
+
+    The checkpoint is pulled back to now, which is what makes the lift outlive this
+    run. Gate 2's delta is run-local and only one run a day carries a brief, so an
+    escalation on any of the other five was computed, discarded, and never seen: the
+    next morning's BEFORE snapshot already held the new urgency and reported nothing.
+    A checkpoint in the past is the one durable way the ledger has of saying "the
+    reader has not been told about this yet", and it survives until a brief goes out.
     """
     rows = con.execute(
         f"SELECT action_id, urgency FROM actions WHERE event_id IN ({_placeholders(ids)})"  # nosec B608
@@ -816,9 +825,9 @@ def _escalate(con: sqlite3.Connection, ids: list[int], urgency: str) -> None:
 
     log.info("Raising %d standing action(s) to urgency %s", len(lifted), urgency)
     con.execute(
-        "UPDATE actions SET urgency = ?"
+        "UPDATE actions SET urgency = ?, next_surface_at = ?"
         f" WHERE action_id IN ({_placeholders(lifted)})",  # nosec B608
-        [urgency, *lifted],
+        [urgency, _stamp(now), *lifted],
     )
     con.commit()
 
@@ -839,7 +848,7 @@ def _apply(
     # Python's. `deadline` stays None until Phase 5 enrichment gives a KEV due date
     # a fact can carry — an inferred deadline would be an urgency nobody can check.
     urgency = urgencies.derive_urgency(facts, severity, None, now.date())
-    _escalate(con, ids, urgency)
+    _escalate(con, ids, urgency, now)
     applied = _Applied([])
 
     for proposal in proposals:
@@ -945,8 +954,18 @@ def snapshot(con: sqlite3.Connection) -> list[emission.ActionState]:
     return [_state_of(row) for row in rows]
 
 
+# The close_reason `expire` stamps, and the one `unreported_expiries` reads back.
+EXPIRED_REASON = "expired_unheard"
+
+
 def expire(con: sqlite3.Connection, now: datetime) -> list[dict]:
-    """Expire every open action past its date, and report what went unheard.
+    """Expire every live action past its date, and report what went unheard.
+
+    Live, not open: a snooze defers when the reader is asked again, and it does not
+    extend how long the advice is worth giving. A patch action snoozed for a month
+    is stale a fortnight in whether anyone deferred it or not, and expiring it says
+    so — where leaving it snoozed would keep it out of every listing and every
+    brief for ever, which is the one outcome a deferral must not produce.
 
     Deviation from the brief's `-> int`: `len()` is still the count, but the silent
     expiry of a patch action is itself information — the brief has to be able to
@@ -954,8 +973,9 @@ def expire(con: sqlite3.Connection, now: datetime) -> list[dict]:
     """
     stamp = _stamp(now)
     rows = con.execute(
-        "SELECT action_id FROM actions WHERE state = 'open' AND expires_at < ?",
-        (stamp,),
+        f"SELECT action_id FROM actions WHERE state IN ({_placeholders(LIVE_STATES)})"  # nosec B608
+        " AND expires_at < ?",
+        [*LIVE_STATES, stamp],
     ).fetchall()
     ids = [row["action_id"] for row in rows]
 
@@ -963,10 +983,9 @@ def expire(con: sqlite3.Connection, now: datetime) -> list[dict]:
         return []
 
     con.execute(
-        "UPDATE actions SET state = 'expired', closed_at = ?,"
-        " close_reason = 'expired_unheard'"
+        "UPDATE actions SET state = 'expired', closed_at = ?, close_reason = ?"
         f" WHERE action_id IN ({_placeholders(ids)})",  # nosec B608
-        [stamp, *ids],
+        [stamp, EXPIRED_REASON, *ids],
     )
     con.commit()
     expired = con.execute(
@@ -976,6 +995,30 @@ def expire(con: sqlite3.Connection, now: datetime) -> list[dict]:
     ).fetchall()
 
     return [dict(row) for row in expired]
+
+
+def unreported_expiries(con: sqlite3.Connection) -> list[dict]:
+    """Every expiry the reader has not been shown yet, oldest first.
+
+    `expire` returns what it expired on the run that happened to notice, and commits
+    it. On the documented four-hourly cron five runs in six send no brief, so an
+    expiry landing on one of them was reported nowhere: the next run has nothing left
+    to expire, and the BEFORE snapshot is deliberately taken after the sweep, so Gate
+    2 has nothing to say either. Reading it back out of the table is what makes the
+    report outlive the run that made it.
+
+    "Not shown" is `last_emitted_at`, which `touch_emitted` stamps only once Mailgun
+    has accepted a brief carrying the action. An expiry closed after that stamp — or
+    on an action that was never emitted at all — is one the reader still has coming.
+    """
+    rows = con.execute(
+        "SELECT * FROM actions WHERE state = 'expired' AND close_reason = ?"
+        " AND (last_emitted_at IS NULL OR closed_at > last_emitted_at)"
+        " ORDER BY action_id",
+        (EXPIRED_REASON,),
+    ).fetchall()
+
+    return [dict(row) for row in rows]
 
 
 # What an event's own state does to the actions standing on it. A resolved or

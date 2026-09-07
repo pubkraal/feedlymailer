@@ -1711,6 +1711,50 @@ class TestExpiry(_ActionsTest):
         self.assertEqual(expired[0]["event_id"], event_id)
         self.assertEqual(expired[0]["state"], "expired")
 
+    def test_an_expiry_stays_unreported_until_a_brief_carries_it(self):
+        """The expiry has to outlive the run that made it: on the four-hourly cron
+        five runs in six send no brief, and `expire` reports only what it expired."""
+        event_id = self._prepared()
+        action_id = self._open(event_id)
+        later = NOW + timedelta(days=15)
+        actions.expire(self.con, later)
+
+        owed = actions.unreported_expiries(self.con)
+
+        self.assertEqual([row["action_id"] for row in owed], [action_id])
+        self.assertEqual(owed[0]["close_reason"], "expired_unheard")
+
+    def test_an_expiry_a_brief_has_carried_is_not_owed_again(self):
+        event_id = self._prepared()
+        action_id = self._open(event_id)
+        later = NOW + timedelta(days=15)
+        actions.expire(self.con, later)
+
+        actions.touch_emitted(self.con, [action_id], later + timedelta(hours=1))
+
+        self.assertEqual(actions.unreported_expiries(self.con), [])
+
+    def test_a_closure_that_is_not_an_expiry_is_never_owed_as_one(self):
+        event_id = self._prepared()
+        self._open(event_id)
+        actions.close_for_event(self.con, event_id=event_id, state="resolved", now=NOW)
+
+        self.assertEqual(actions.unreported_expiries(self.con), [])
+
+    def test_an_expiry_of_an_action_a_brief_carried_while_it_was_open_is_still_owed(
+        self,
+    ):
+        event_id = self._prepared()
+        action_id = self._open(event_id)
+        actions.touch_emitted(self.con, [action_id], NOW)
+
+        actions.expire(self.con, NOW + timedelta(days=15))
+
+        self.assertEqual(
+            [row["action_id"] for row in actions.unreported_expiries(self.con)],
+            [action_id],
+        )
+
     def test_an_action_on_its_expiry_date_is_not_yet_expired(self):
         event_id = self._prepared()
         self._open(event_id)
@@ -1732,13 +1776,27 @@ class TestExpiry(_ActionsTest):
 
         self.assertEqual(actions.expire(self.con, NOW + timedelta(days=90)), [])
 
-    def test_a_snoozed_action_is_not_expired(self):
+    def test_a_snoozed_action_expires_like_an_open_one(self):
         event_id = self._prepared()
         self._open(event_id)
         self.con.execute("UPDATE actions SET state = 'snoozed'")
         self.con.commit()
 
-        self.assertEqual(actions.expire(self.con, NOW + timedelta(days=90)), [])
+        expired = actions.expire(self.con, NOW + timedelta(days=90))
+
+        self.assertEqual([row["state"] for row in expired], ["expired"])
+
+    def test_a_snoozed_action_inside_its_window_is_left_alone(self):
+        event_id = self._prepared()
+        action_id = self._open(event_id)
+        self.con.execute("UPDATE actions SET state = 'snoozed'")
+        self.con.commit()
+
+        self.assertEqual(actions.expire(self.con, NOW), [])
+        row = self.con.execute(
+            "SELECT state FROM actions WHERE action_id = ?", (action_id,)
+        ).fetchone()
+        self.assertEqual(row["state"], "snoozed")
 
     def test_expiring_twice_expires_nothing_the_second_time(self):
         event_id = self._prepared()

@@ -359,12 +359,73 @@ Three defects the dry run found that the whole test suite could not:
   advertisements. Marketing is being modelled as news. Harmless while Phase 2 is invisible;
   Phase 3 must not let an `other`/`unknown` event produce an action.
 
-### Phase 3 — events, actions, shadow email ⬜
+### Phase 3 — events, actions, shadow email ✅ complete
 
-`events.py`, `actions.py`, `stats.py`, `digest.py --shadow`.
+`events.py` lifecycle, `actions.py`, `stats.py`, `brief.py`, `kb.py actions`, `digest.py
+--shadow`. 2162 tests, 100% coverage.
 
-**Observable difference:** two emails each morning — the normal digest, and a `[SHADOW]`
-action-led brief to `email.urgent_to` only. Clients see nothing. Runs 2–4 weeks.
+**Observable difference:** two emails each morning — the unchanged client digest, and a
+`[SHADOW]` action-led brief to `email.urgent_to` only. Two tests are the acceptance criteria and
+both are green: `InvisibilityTest` (a populated knowledge base produces byte-identical client
+HTML to an empty one) and `test_shadow_mode_never_reads_email_to` (a sentinel address in
+`email.to` appears in no outbound call and no rendered HTML).
+
+Verified by hand on the finished code:
+
+- **The filler is refused.** A proposed action reading "Review your security posture" /
+  "Improve your overall security" is rejected `names_nothing_linked` and never lands. That is
+  §5's stated purpose working on real input.
+- **Urgency is derived, not asked for.** An event asserting `exploited_in_wild` produces an
+  action at `now`; the same event with only `patch_available` produces `this_week`.
+- **The ladder holds.** Day 0 renders the action in full; days 1 and 2 render *nothing at all*
+  and the brief is quiet; day 3 renders one compact "Still open" line with age and state and no
+  rationale. An ongoing story no longer produces an entry every day it is in the news — which is
+  the complaint this rebuild exists to answer.
+- **The baseline refuses to characterise a period it cannot.** On a fresh database every metric
+  reads `insufficient_history` and the brief makes no comparative claim. `brief.py` imports no
+  LLM client at all, so "busy week" is structurally unreachable rather than prompt-discouraged.
+
+Two design decisions taken during the adversarial pass, both recorded because they will be
+questioned later:
+
+- **An escalation consumes a ladder rung** rather than restarting it. The action was shown in
+  full on the day it escalated, so it was the loudest item in that brief, not the quietest.
+  Restarting the ladder costs either `emit_count` — an audit number `kb.py actions show`
+  renders — or a schema column.
+- **An escalation that happens on a non-emitting run** reaches the next brief as a "Still open"
+  line at its new urgency, not as a full `ESCALATED —` block. Full fidelity needs persisted
+  last-shown urgency and state columns, i.e. schema v2→v3. Deliberately deferred.
+
+**Known limit, for Phase 4.** The brief has no size cap: ~1.12 KB per action, crossing the
+~100 KB clipping threshold most mail clients apply at around 88 actions. Closed, Expired
+unactioned and Baseline render last, so they are what gets clipped. A cap is a product decision
+— what N, what happens to the withheld actions, whether ordering changes instead — and
+truncating advice is itself a way to hide it.
+
+### The failure that keeps recurring
+
+Three times now, the defect that mattered most lived in the gap *between* two modules that were
+each correct and each fully tested:
+
+1. **Phase 2:** `event_facts.evidence` was never written — spans verified, then dropped, because
+   `novelty.Fact` had nowhere to carry them.
+2. **Phase 2:** `dossier._linked_event_ids` used the survivor's own id while every other branch
+   used the merged set, so `kb.py merge` lost what it merged.
+3. **Phase 3:** `events.apply_state` had **no production caller at all.** The lifecycle state
+   machine was built, tested to 100%, and never invoked — so no event ever left its creation
+   state, `close_for_event` could never fire, and Gate 2's `closed` kind was unreachable in the
+   live pipeline. Zero existing tests broke when it was wired in, which is the measure of how
+   untested that path was.
+
+A related pattern, twice: **a mention is not a claim.** In Phase 2 a CVE in a passing aside
+became a full-strength identity key and auto-merged two unrelated events. In Phase 3 every
+relationship edge counted as grounding while `resolve` flattened all roles to affects-edges, so
+a vendor named in passing asserted an action applied to anyone running it. Every new layer that
+reads the graph needs the rule enforced again.
+
+**What to do about it in Phase 4:** unit tests cannot catch these. Write the integration
+assertion first — drive the real pipeline and assert on what comes out the far end — and grep
+for a production caller of every new public function before believing it is wired.
 
 ### Phase 4 — cutover ⬜
 

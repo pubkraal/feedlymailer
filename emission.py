@@ -8,7 +8,21 @@ _WEEK = timedelta(days=7)
 
 # The widening ladder, as the gap each emission earns: day 3, day 7, then weekly.
 _WIDTHS = {1: timedelta(days=3), 2: _WEEK}
+# The two closures the system makes: `actions.close_for_event` when an event answers
+# the advice, and `actions.expire` when the advice runs out of life. 'dismissed' is
+# missing on purpose, and 'superseded' has a branch of its own. Only `kb.py actions
+# dismiss` ever writes 'dismissed', so it is the reader's own verdict on their own
+# estate — telling them tomorrow that they can stop watching something they struck off
+# themselves is not news. 'completed' has to be reported whatever wrote it, because
+# `close_for_event` writes it too, and that one is news.
 _CLOSED_STATES = frozenset({"completed", "expired"})
+
+# Live means open or snoozed in every rule in this module, not in some of them.
+# `kb.py actions snooze` is the first writer of 'snoozed', and it defers an action
+# by moving `next_surface_at`, not by taking it out of play: a snoozed action ages
+# when its checkpoint falls due, and its closure is reported like any other. Rules
+# that read 'open' where the rest of the module reads live left a snoozed action
+# that could never come back and could never be seen to end.
 _LIVE_STATES = frozenset({"open", "snoozed"})
 
 
@@ -87,7 +101,7 @@ def _classify(
             detail=f"superseded by action {successor}",
         )
 
-    if after.state in _CLOSED_STATES and before.state == "open":
+    if after.state in _CLOSED_STATES and before.state in _LIVE_STATES:
         return Change(
             action_id=after.action_id,
             kind="closed",
@@ -120,7 +134,7 @@ def _utc(moment: datetime) -> datetime:
 
 
 def _is_ageing(before: ActionState, after: ActionState, now: datetime) -> bool:
-    if after.state != "open":
+    if after.state not in _LIVE_STATES:
         return False
 
     if after.urgency != before.urgency:
