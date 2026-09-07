@@ -1,4 +1,13 @@
 /__pycache__
 /.coverage
+/.pytest_cache
 /config.yaml
+/.venv
+
+# SQLite state: the database, its WAL/SHM sidecars, and migration backups.
 /state.db
+/state.db-wal
+/state.db-shm
+/state.db.bak-*
+/*.shadow.db*
+/replay.db*
