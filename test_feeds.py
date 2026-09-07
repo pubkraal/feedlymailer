@@ -246,6 +246,17 @@ class TestFetchRssArticles(unittest.TestCase):
         self.assertEqual(articles[0]["published_raw"], "not a date")
 
     @patch("feeds.feedparser.parse")
+    def test_published_at_is_none_when_the_feed_date_is_invalid(self, mock_parse):
+        entry = _make_entry(published="13 months ago")
+        entry.published_parsed = (2026, 13, 45, 99, 0, 0, 0, 0, 0)
+        mock_parse.return_value = _make_feed(entries=[entry])
+
+        cfg = self._cfg(categories={"Tech": ["https://t.com/feed"]})
+        articles = fetch_rss_articles(cfg)
+
+        self.assertIsNone(articles[0]["published_at"])
+
+    @patch("feeds.feedparser.parse")
     def test_default_max_articles_is_50(self, mock_parse):
         entries = [
             _make_entry(title=f"Art {i}", link=f"https://example.com/{i}")
