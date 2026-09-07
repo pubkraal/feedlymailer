@@ -870,6 +870,48 @@ class TestAudit(_KBCase):
         self.assertIn("unsure mention", out)
         self.assertNotIn("certain mention", out)
 
+    def test_an_event_decisions_candidates_are_named_with_their_scores(self):
+        """resolve.py logs event candidates as {event_id, score}, not {entity_id, method}."""
+        event_id = self.event("Citrix NetScaler exploitation")
+        self.decision(
+            scope="event",
+            decision="new",
+            method="adjudicated",
+            confidence=0.8,
+            candidates=[{"event_id": event_id, "score": 0.3431}],
+        )
+
+        code, out, _ = self.run_kb(["audit"])
+
+        self.assertEqual(code, 0)
+        self.assertIn("Citrix NetScaler exploitation", out)
+        self.assertIn("0.34", out)
+        self.assertNotIn("unknown", out)
+
+    def test_a_candidate_with_neither_method_nor_score_does_not_crash_the_audit(self):
+        """candidates is free-form JSON; one odd row must not cost the reader the audit."""
+        event_id = self.event("Half-written candidate")
+        self.decision(
+            scope="event", decision="new", candidates=[{"event_id": event_id}]
+        )
+
+        code, out, err = self.run_kb(["audit"])
+
+        self.assertEqual(code, 0)
+        self.assertEqual(err, "")
+        self.assertIn("Half-written candidate", out)
+        self.assertIn("scored ?", out)
+
+    def test_an_entity_decisions_candidates_are_still_named_with_their_method(self):
+        entity_id = self.entity("actor", "APT29")
+        self.decision(candidates=[{"entity_id": entity_id, "method": "alias_exact"}])
+
+        code, out, _ = self.run_kb(["audit"])
+
+        self.assertEqual(code, 0)
+        self.assertIn("APT29", out)
+        self.assertIn("alias_exact", out)
+
     def test_the_confidence_bound_can_be_raised(self):
         self.decision(mention_text="certain mention", confidence=0.99)
 

@@ -412,7 +412,7 @@ def _audited(con: sqlite3.Connection, row: dict) -> dict:
     seen["chosen_name"] = _optional_name(con, row["chosen_id"])
     seen["created_name"] = _optional_name(con, row["created_id"])
     seen["candidates"] = [
-        {**candidate, "name": _optional_name(con, candidate.get("entity_id"))}
+        {**candidate, "name": _optional_name(con, _candidate_id(candidate))}
         for candidate in row["candidates"]
     ]
 
@@ -477,10 +477,30 @@ def _quoted(evidence) -> str | None:
     return f'"{evidence}"'
 
 
+def _candidate_id(candidate: dict):
+    """An entity decision names its candidates entity_id; an event decision, event_id."""
+    return candidate.get("entity_id", candidate.get("event_id"))
+
+
+def _candidate_why(candidate: dict) -> str:
+    """How this candidate got here: the method that found it, or the score it earned.
+
+    Event candidates are scored, not matched by a named method. Rendering them as
+    "via unknown" hid what the adjudicator was weighing on exactly the decisions a
+    wrong merge would come from.
+    """
+    if candidate.get("method"):
+        return f'via {candidate["method"]}'
+
+    score = candidate.get("score")
+
+    return "scored ?" if score is None else f"scored {score:.2f}"
+
+
 def _candidates_text(row: dict) -> str | None:
     labels = [
-        f'{_named_text(candidate.get("entity_id"), candidate.get("name"))}'
-        f' via {candidate.get("method") or "unknown"}'
+        f'{_named_text(_candidate_id(candidate), candidate.get("name"))}'
+        f" {_candidate_why(candidate)}"
         for candidate in row["candidates"]
     ]
 

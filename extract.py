@@ -74,6 +74,20 @@ ENTITY_ROLES = (
 # A key novelty.is_novel cannot judge always answers "unknown_key", so a fact carrying
 # one could never be new and is worthless in the ledger. The vocabulary is taken from
 # novelty rather than retyped, so the two cannot drift apart.
+# The vocabulary of vulnerabilities.patch_status in store.py's schema. It is closed for
+# the same reason novelty.EXPLOITATION_SCALE is: urgency.derive_urgency compares
+# patch_status to "patch_available" exactly, so a free-text "hotfix released" reads as
+# "no patch exists" and silently costs the reader an urgency step. Gate 1 also treats any
+# change of value as a development, so restatements of one patch would re-report forever.
+PATCH_STATUS_SCALE = (
+    "unknown",
+    "no_patch",
+    "workaround_only",
+    "patch_available",
+    "patch_incomplete",
+    "eol",
+)
+
 FACT_KEYS = (
     "exploitation_status",
     "patch_status",
@@ -161,7 +175,9 @@ role: {", ".join(ENTITY_ROLES)}
 fact key: {", ".join(FACT_KEYS)}
 
 Facts: `value` is a short canonical string. exploitation_status is one of
-{", ".join(novelty.EXPLOITATION_SCALE)}. Set `numeric` for cvss_base and for the count keys
+{", ".join(novelty.EXPLOITATION_SCALE)}; patch_status is one of
+{", ".join(PATCH_STATUS_SCALE)}. Use those words, not the article's — a hotfix, a patch and a
+fixed build are all patch_available. Set `numeric` for cvss_base and for the count keys
 ({", ".join(novelty.MAGNITUDE_KEYS)}); leave it null otherwise.
 
 development_type is how this article moves the story on, not how interesting it is. An
@@ -354,18 +370,24 @@ def _judgeable(fact: ExtractedFact) -> bool:
 
         return False
 
-    if (
-        fact.key == "exploitation_status"
-        and fact.value not in novelty.EXPLOITATION_SCALE
-    ):
+    scale = _SCALED_FACT_KEYS.get(fact.key)
+
+    if scale is not None and fact.value not in scale:
         log.warning(
-            "Dropping fact exploitation_status=%r: value is off the closed scale",
+            "Dropping fact %s=%r: value is off the closed scale",
+            fact.key,
             fact.value,
         )
 
         return False
 
     return True
+
+
+_SCALED_FACT_KEYS = {
+    "exploitation_status": novelty.EXPLOITATION_SCALE,
+    "patch_status": PATCH_STATUS_SCALE,
+}
 
 
 def _finite(numeric: float | None) -> bool:

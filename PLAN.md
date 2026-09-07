@@ -306,6 +306,59 @@ surfaced by driving the whole pipeline and then the CLI by hand:
 two correct modules. Phase 3 should add end-to-end assertions alongside its unit tests from the
 start, and the deliverable should be exercised by hand before it is believed.
 
+### What the first live dry run showed (2026-09-07)
+
+30 articles fetched, 21 extracted, 20 events created, 1 matched, 66 facts, 0 failures.
+29 LLM calls, 128k input / 42k output tokens — about **$1 of one day's traffic**, so roughly
+**$30/month**, on the plan's estimate. The run took 7½ minutes, most of it the polite per-host
+fetch delay.
+
+The one match was the system working exactly as intended: The Hacker News and Security.NL both
+covering the N-able N-central RCE, matched deterministically on the shared CVE, no LLM call.
+Both adjudications were correctly split, with legible reasoning. **20 of 21 articles created new
+events**, which is the cold start §11 predicts and not a fragmentation signal: promotion needs
+two distinct sources, so on day one almost nothing is `confirmed` and candidate generation has
+nearly nothing to work with. Judge absorption after a fortnight, not after one run.
+
+Three defects the dry run found that the whole test suite could not:
+
+- **`kb.py audit` could not show event candidates.** `resolve.py` logs them as
+  `{event_id, score}`, `entities.py` as `{entity_id, method}`, and the renderer only understood
+  the second — so every event decision, which is where a wrong merge comes from, printed
+  "candidates None via unknown". The one safety net §11 relies on had a hole in exactly the
+  place it matters. Fixed.
+- **The live `config.yaml` had no `knowledge_base` section**, so `generic_vendors` was empty.
+  Microsoft was a full-weight matching signal, and it duly offered "Switzerland adopts an
+  open-source alternative to Microsoft 365" as a candidate for a Teams phishing article. The
+  adjudicator split correctly, but that is a merge magnet running unguarded and an Opus call
+  that should never have been needed. Seeded now.
+- **`patch_status` accepted free text.** The run recorded `patched`, `hotfix released`,
+  `mitigation_available`, `unpatched` and `patch_available` — five spellings of one property.
+  `urgency.derive_urgency` compares to `"patch_available"` exactly, so four of those five read
+  as "no patch exists" and cost the reader an urgency step; and because Gate 1 treats any change
+  of value as a development, restatements of one patch would have re-reported forever. Its
+  sibling `exploitation_status` was already constrained to `novelty.EXPLOITATION_SCALE` — this
+  was pure asymmetry. Now closed against `extract.PATCH_STATUS_SCALE`.
+
+**Carried into Phase 3, deliberately not fixed now:**
+
+- **`event_facts.entity_id` is never populated** — 0 of 66 rows. Fact values are free strings, so
+  "Google" and "Google Cloud" are two affected vendors and "Progress" and "Progress Software" are
+  two advisory issuers. Gate 1's set difference dedupes on text rather than identity. This blocks
+  the action grounding rule in §5 ("the condition must reference at least one entity linked to
+  the event"), because a string-valued fact cannot be checked against the entity graph. Phase 3
+  should populate it during `resolve`, where the entity is already resolved.
+- **The mention-in-span rule may be too strict.** It dropped a real entity (`Odido`) because the
+  model quoted a sentence saying "de telecomprovider" rather than one naming the company. The
+  rule is right — it is what catches a hallucinated entity carrying a real quote — but it costs
+  recall when an article names something once and refers to it obliquely after. Watch how often
+  it fires before loosening anything.
+- **Free-text `affected_count` values** ("meer dan zes miljoen mensen") render badly, though the
+  parallel `numeric` is extracted correctly so Gate 1 is unaffected. Cosmetic.
+- **Six of twenty events came back `kind='other'`,** two of them DarkReading webinar
+  advertisements. Marketing is being modelled as news. Harmless while Phase 2 is invisible;
+  Phase 3 must not let an `other`/`unknown` event produce an action.
+
 ### Phase 3 — events, actions, shadow email ⬜
 
 `events.py`, `actions.py`, `stats.py`, `digest.py --shadow`.

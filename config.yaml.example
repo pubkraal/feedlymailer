@@ -44,6 +44,12 @@ knowledge_base:
   generic_vendors:
     - "Microsoft"
     - "Google"
+    - "Amazon"
+    - "AWS"
+    - "Apple"
+    - "Cloudflare"
+    - "OpenAI"
+    - "Meta"
 
   # Body fetching, for the articles about to be extracted. Each URL is fetched
   # once, ever. robots.txt is always respected and cannot be configured off.

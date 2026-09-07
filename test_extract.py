@@ -182,6 +182,45 @@ class VocabularyTest(unittest.TestCase):
         )
 
 
+class PatchStatusVocabularyTest(unittest.TestCase):
+    """patch_status is enum-valued downstream: urgency.derive_urgency matches it exactly."""
+
+    def verify(self, value):
+        source = "Progress shipped a hotfix for the flaw"
+        extraction = _extraction(
+            facts=[
+                extract.ExtractedFact(
+                    key="patch_status", value=value, numeric=None, evidence=source
+                )
+            ]
+        )
+
+        return extract.verify(extraction, source).facts
+
+    def test_every_value_on_the_scale_survives(self):
+        for value in extract.PATCH_STATUS_SCALE:
+            with self.subTest(value=value):
+                self.assertEqual([f.value for f in self.verify(value)], [value])
+
+    def test_a_value_off_the_scale_is_dropped(self):
+        for value in (
+            "patched",
+            "hotfix released",
+            "mitigation_available",
+            "unpatched",
+        ):
+            with self.subTest(value=value):
+                self.assertEqual(self.verify(value), [])
+
+    def test_the_scale_is_the_one_urgency_reads(self):
+        self.assertIn("patch_available", extract.PATCH_STATUS_SCALE)
+
+    def test_the_prompt_states_the_scale(self):
+        for value in extract.PATCH_STATUS_SCALE:
+            with self.subTest(value=value):
+                self.assertIn(value, extract.EXTRACT_SYSTEM)
+
+
 class MaterialityTest(unittest.TestCase):
     def test_always_material_types_are_material_without_a_novel_fact(self):
         for development_type in extract.ALWAYS_MATERIAL:
