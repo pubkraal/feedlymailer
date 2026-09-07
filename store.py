@@ -523,8 +523,17 @@ _ARTICLE_COLUMNS = (
     "sent_at",
 )
 
+DEFAULT_PENDING_AGE = timedelta(days=2)
+
 _MAX_SQL_VARIABLES = 900
 _MAX_MERGE_DEPTH = 8
+
+
+def _as_utc(moment: datetime) -> datetime:
+    if moment.tzinfo is None:
+        return moment.replace(tzinfo=timezone.utc)
+
+    return moment.astimezone(timezone.utc)
 
 
 def _chunks(values: list, size: int = _MAX_SQL_VARIABLES):
@@ -574,12 +583,36 @@ def last_emission(con: sqlite3.Connection) -> datetime | None:
     return datetime.fromisoformat(sent_at)
 
 
-def record_emission(con: sqlite3.Connection, run_id: int, now: datetime) -> None:
-    """Mark a run as having emailed the digest at the given moment."""
+def _emission_update(con: sqlite3.Connection, run_id: int, now: datetime) -> None:
     con.execute(
         "UPDATE runs SET emitted = 1, email_sent_at = ? WHERE run_id = ?",
         (now.isoformat(), run_id),
     )
+
+
+def record_emission(con: sqlite3.Connection, run_id: int, now: datetime) -> None:
+    """Mark a run as having emailed the digest at the given moment."""
+    _emission_update(con, run_id, now)
+    con.commit()
+
+
+def record_delivery(
+    con: sqlite3.Connection, run_id: int, article_ids, now: datetime
+) -> None:
+    """Record the emission and stamp the delivered articles in one transaction.
+
+    Committed separately, an interruption between the two writes leaves a
+    digest delivered and recorded while its articles stay pending, so the next
+    run pays to compose and send the same digest again.
+    """
+    try:
+        _emission_update(con, run_id, now)
+        _sent_update(con, article_ids, now)
+    except Exception:
+        con.rollback()
+
+        raise
+
     con.commit()
 
 
@@ -645,8 +678,7 @@ def filter_unseen(con: sqlite3.Connection, articles: list[dict]) -> list[dict]:
     return [article for article in articles if article["id"] not in known]
 
 
-def mark_sent(con: sqlite3.Connection, article_ids, now: datetime) -> None:
-    """Stamp the given articles as included in the digest sent at that moment."""
+def _sent_update(con: sqlite3.Connection, article_ids, now: datetime) -> None:
     for chunk in _chunks(list(article_ids), _MAX_SQL_VARIABLES - 1):
         placeholders = ", ".join("?" * len(chunk))
         con.execute(
@@ -654,7 +686,44 @@ def mark_sent(con: sqlite3.Connection, article_ids, now: datetime) -> None:
             [now.isoformat(), *chunk],
         )
 
+
+def mark_sent(con: sqlite3.Connection, article_ids, now: datetime) -> None:
+    """Stamp the given articles as included in the digest sent at that moment."""
+    _sent_update(con, article_ids, now)
     con.commit()
+
+
+def pending_articles(
+    con: sqlite3.Connection, now: datetime, max_age: timedelta = DEFAULT_PENDING_AGE
+) -> list[dict]:
+    """Return unsent articles first seen within the window, oldest first.
+
+    `first_seen_at` is stored as a UTC ISO string and compared as text, so the
+    cutoff is normalised to UTC before the query; a naive `now` is read as UTC.
+    """
+    rows = con.execute(
+        "SELECT article_id, url, title, source, category, published_at, snippet,"
+        " relevant, reason, summary FROM articles"
+        " WHERE sent_at IS NULL AND first_seen_at >= ?"
+        " ORDER BY first_seen_at, article_id",
+        (_as_utc(now - max_age).isoformat(),),
+    ).fetchall()
+
+    return [
+        {
+            "id": row["article_id"],
+            "url": row["url"],
+            "title": row["title"],
+            "source": row["source"],
+            "category": row["category"],
+            "published_at": row["published_at"],
+            "snippet": row["snippet"] or "",
+            "relevant": row["relevant"],
+            "reason": row["reason"] or "",
+            "summary": row["summary"] or "",
+        }
+        for row in rows
+    ]
 
 
 def prune_bodies(con: sqlite3.Connection, now: datetime, days: int = 30) -> int:

@@ -4,7 +4,7 @@ import unittest
 
 import anthropic
 import httpx
-from pydantic import BaseModel
+from pydantic import BaseModel, ValidationError
 
 import llm
 
@@ -66,6 +66,14 @@ def _message(*, parsed_output=None, content=None, input_tokens=10, output_tokens
     m.usage = _usage(input_tokens=input_tokens, output_tokens=output_tokens)
 
     return m
+
+
+def _validation_error():
+    """A real pydantic ValidationError, as messages.parse raises for invalid output."""
+    try:
+        Extraction.model_validate({"title": "t"})
+    except ValidationError as exc:
+        return exc
 
 
 def _status_error(status: int, *, headers=None):
@@ -304,6 +312,39 @@ class AskTest(unittest.TestCase):
                 self.assertEqual(len(client.messages.calls), 1)
                 self.assertEqual(sleeper.delays, [])
                 self.assertIn(str(status), logs.output[0])
+
+
+class SchemaViolationTest(unittest.TestCase):
+    """The model can answer 200 OK with output that does not fit the schema."""
+
+    def test_ask_returns_none_instead_of_raising(self):
+        client = _Client(_validation_error())
+
+        with self.assertLogs("llm", level="WARNING") as captured:
+            got = llm.ask(client, system="s", prompt="p", schema=Extraction)
+
+        self.assertIsNone(got)
+        self.assertIn("does not validate", "\n".join(captured.output))
+
+    def test_a_schema_violation_is_not_retried(self):
+        client = _Client(_validation_error())
+        sleeper = _Sleeper()
+
+        with self.assertLogs("llm", level="WARNING"):
+            llm.ask(client, system="s", prompt="p", schema=Extraction, sleep=sleeper)
+
+        self.assertEqual(len(client.messages.calls), 1)
+        self.assertEqual(sleeper.delays, [])
+
+    def test_a_schema_violation_still_counts_as_an_attempt(self):
+        client = _Client(_validation_error())
+        usage = llm.UsageTracker()
+
+        with self.assertLogs("llm", level="WARNING"):
+            llm.ask(client, system="s", prompt="p", schema=Extraction, usage=usage)
+
+        self.assertEqual(usage.total.calls, 1)
+        self.assertEqual(usage.total.input_tokens, 0)
 
 
 class ConstantsTest(unittest.TestCase):

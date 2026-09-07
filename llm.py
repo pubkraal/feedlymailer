@@ -2,7 +2,11 @@
 
 Every prompt in the digest goes through `ask` (structured output, validated
 against a pydantic schema) or `ask_text` (prose). Both swallow API failures and
-return an empty result, so one dead stage never crashes a digest run.
+return an empty result, so one dead stage never crashes a digest run. The SDK
+validates a structured response inside `messages.parse`, so a 200 carrying
+schema-invalid output arrives here as a pydantic ValidationError rather than an
+APIError; it is swallowed the same way and never retried, since replaying the
+same prompt would only buy the same invalid answer.
 """
 
 import logging
@@ -12,6 +16,7 @@ from dataclasses import dataclass
 
 import anthropic
 import httpx
+from pydantic import ValidationError
 
 log = logging.getLogger(__name__)
 
@@ -170,6 +175,11 @@ def _send(send, *, kwargs, retries, sleep, usage):
     while True:
         try:
             msg = send(**kwargs)
+        except ValidationError as exc:
+            _record(usage)
+            log.warning("Claude returned output that does not validate: %s", exc)
+
+            return None
         except _API_FAILURES as exc:
             _record(usage)
             wait = _wait_for(exc, attempt=attempt, retries=retries, backoff=backoff)

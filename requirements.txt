@@ -1,7 +1,11 @@
 # anthropic 1.x replaces httpx with httpx2; digest.py imports httpx directly
 # for Timeout/TimeoutException, so an unbounded upgrade breaks the cron job.
+# (llm.py is the importer since Phase 1.)
 anthropic>=0.84,<1.0
 httpx>=0.27,<1.0
+# Used directly: llm.ask validates every structured response against a
+# pydantic model, and relevance.py defines those models.
+pydantic>=2.0,<3.0
 feedparser>=6.0
 requests>=2.31.0
 pyyaml>=6.0

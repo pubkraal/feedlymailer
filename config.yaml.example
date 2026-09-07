@@ -37,6 +37,10 @@ email:
     - "john@example.com"
     # - "colleague@example.com"
   from: "digest@mg.yourdomain.com"
+  # Owner-only. Urgent, non-client-facing output goes here and never to `to`.
+  # Used from Phase 3 onwards (shadow digests, escalation interrupts).
+  urgent_to:
+    - "john@example.com"
 
 # Describe your interests — this goes directly into the Claude relevance prompt.
 # Be as specific as you like; more detail = better filtering.

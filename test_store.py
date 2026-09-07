@@ -1790,5 +1790,258 @@ class TestRequiredArticleColumns(_StoreTest):
                     con.execute(self._INSERT, values)
 
 
+class _RefusingConnection:
+    """A real connection whose writes to one table fail, as a locked database does."""
+
+    def __init__(self, con, table):
+        self._con = con
+        self._table = table
+
+    def execute(self, sql, *args):
+        if f"UPDATE {self._table}" in sql:
+            raise sqlite3.OperationalError("database is locked")
+
+        return self._con.execute(sql, *args)
+
+    def __getattr__(self, name):
+        return getattr(self._con, name)
+
+
+class TestRecordDelivery(_StoreTest):
+
+    def _delivered_db(self):
+        con = self._ready_db()
+        run_id = store.start_run(con, _NOW)
+        store.upsert_article(con, _article(article_id="a"), run_id, _NOW)
+
+        return con, run_id
+
+    def _emitted(self, con, run_id):
+        return con.execute(
+            "SELECT emitted, email_sent_at FROM runs WHERE run_id = ?", (run_id,)
+        ).fetchone()
+
+    def test_the_emission_and_the_sent_stamps_land_together(self):
+        con, run_id = self._delivered_db()
+
+        store.record_delivery(con, run_id, ["a"], _NOW)
+
+        row = self._emitted(con, run_id)
+        self.assertEqual(row["emitted"], 1)
+        self.assertEqual(row["email_sent_at"], _NOW.isoformat())
+        self.assertEqual(store.pending_articles(con, _NOW), [])
+
+    def test_a_refused_stamp_takes_the_emission_down_with_it(self):
+        con, run_id = self._delivered_db()
+
+        with self.assertRaises(sqlite3.OperationalError):
+            store.record_delivery(
+                _RefusingConnection(con, "articles"), run_id, ["a"], _NOW
+            )
+
+        self.assertEqual(self._emitted(con, run_id)["emitted"], 0)
+        self.assertEqual(
+            [row["id"] for row in store.pending_articles(con, _NOW)], ["a"]
+        )
+
+
+class TestPendingArticles(_StoreTest):
+
+    def _ingest(self, con, article_id, first_seen_at, **fields):
+        article = {**_article(article_id=article_id), **fields}
+        store.upsert_article(con, article, None, first_seen_at)
+
+    def test_an_empty_database_has_nothing_pending(self):
+        self.assertEqual(store.pending_articles(self._ready_db(), _NOW), [])
+
+    def test_only_the_unsent_articles_are_pending(self):
+        con = self._ready_db()
+        self._ingest(con, "a", _NOW - timedelta(hours=1))
+        self._ingest(con, "b", _NOW - timedelta(hours=2))
+        store.mark_sent(con, ["b"], _NOW)
+
+        pending = store.pending_articles(con, _NOW)
+
+        self.assertEqual([row["id"] for row in pending], ["a"])
+
+    def test_an_article_ingested_by_an_earlier_run_is_still_pending(self):
+        con = self._ready_db()
+        earlier_run = store.start_run(con, _NOW - timedelta(hours=8))
+        store.upsert_article(
+            con, _article(article_id="a"), earlier_run, _NOW - timedelta(hours=8)
+        )
+
+        self.assertEqual(
+            [row["id"] for row in store.pending_articles(con, _NOW)], ["a"]
+        )
+
+    def test_an_article_at_the_window_edge_is_still_pending(self):
+        con = self._ready_db()
+        self._ingest(con, "at-the-edge", _NOW - store.DEFAULT_PENDING_AGE)
+
+        pending = store.pending_articles(con, _NOW)
+
+        self.assertEqual([row["id"] for row in pending], ["at-the-edge"])
+
+    def test_an_article_a_moment_past_the_window_is_dropped(self):
+        con = self._ready_db()
+        self._ingest(
+            con,
+            "a-moment-older",
+            _NOW - store.DEFAULT_PENDING_AGE - timedelta(microseconds=1),
+        )
+
+        self.assertEqual(store.pending_articles(con, _NOW), [])
+
+    def test_the_default_window_is_the_published_constant(self):
+        con = self._ready_db()
+        self._ingest(con, "inside", _NOW - timedelta(days=1))
+        self._ingest(con, "outside", _NOW - timedelta(days=3))
+
+        self.assertEqual(
+            store.pending_articles(con, _NOW),
+            store.pending_articles(con, _NOW, store.DEFAULT_PENDING_AGE),
+        )
+        self.assertEqual(
+            [row["id"] for row in store.pending_articles(con, _NOW)], ["inside"]
+        )
+
+    def test_a_custom_window_overrides_the_default(self):
+        con = self._ready_db()
+        self._ingest(con, "three-days-old", _NOW - timedelta(days=3))
+
+        self.assertEqual(store.pending_articles(con, _NOW), [])
+        self.assertEqual(
+            [row["id"] for row in store.pending_articles(con, _NOW, timedelta(days=7))],
+            ["three-days-old"],
+        )
+
+    def test_a_narrower_window_drops_what_the_default_would_keep(self):
+        con = self._ready_db()
+        self._ingest(con, "a-day-old", _NOW - timedelta(days=1))
+
+        self.assertEqual(store.pending_articles(con, _NOW, timedelta(hours=4)), [])
+
+    def test_the_backfilled_legacy_corpus_is_not_pending(self):
+        seen, sent = _legacy_corpus()
+        con = self._migrated_legacy_db(seen=seen, sent=sent)
+        much_later = datetime(2026, 9, 7, 8, 0, tzinfo=timezone.utc)
+
+        self.assertEqual(store.pending_articles(con, much_later), [])
+
+    def test_articles_are_returned_oldest_first(self):
+        con = self._ready_db()
+        self._ingest(con, "newest", _NOW - timedelta(hours=1))
+        self._ingest(con, "oldest", _NOW - timedelta(hours=9))
+        self._ingest(con, "middle", _NOW - timedelta(hours=5))
+
+        pending = store.pending_articles(con, _NOW)
+
+        self.assertEqual([row["id"] for row in pending], ["oldest", "middle", "newest"])
+
+    def test_articles_sharing_a_timestamp_are_ordered_by_id(self):
+        con = self._ready_db()
+        same_moment = _NOW - timedelta(hours=1)
+        for article_id in ("c", "a", "b"):
+            self._ingest(con, article_id, same_moment)
+
+        pending = store.pending_articles(con, _NOW)
+
+        self.assertEqual([row["id"] for row in pending], ["a", "b", "c"])
+
+    def test_an_article_carries_the_fields_the_renderer_needs(self):
+        con = self._ready_db()
+        self._ingest(
+            con,
+            "a",
+            _NOW - timedelta(hours=1),
+            published_at="2026-03-05T06:00:00+00:00",
+            relevant=1,
+            reason="Affects the estate.",
+            summary="Patches shipped.",
+        )
+
+        row = store.pending_articles(con, _NOW)[0]
+
+        self.assertEqual(
+            row,
+            {
+                "id": "a",
+                "url": "a",
+                "title": "Patch Tuesday lands",
+                "source": "Dark Reading",
+                "category": "Security",
+                "published_at": "2026-03-05T06:00:00+00:00",
+                "snippet": "Microsoft shipped fixes.",
+                "relevant": 1,
+                "reason": "Affects the estate.",
+                "summary": "Patches shipped.",
+            },
+        )
+
+    def test_an_unscored_article_keeps_a_null_relevance(self):
+        con = self._ready_db()
+        self._ingest(con, "unscored", _NOW - timedelta(hours=1))
+        self._ingest(con, "rejected", _NOW - timedelta(hours=1), relevant=0)
+        self._ingest(con, "accepted", _NOW - timedelta(hours=1), relevant=1)
+
+        relevance = {
+            row["id"]: row["relevant"] for row in store.pending_articles(con, _NOW)
+        }
+
+        self.assertIsNone(relevance["unscored"])
+        self.assertEqual(relevance["rejected"], 0)
+        self.assertEqual(relevance["accepted"], 1)
+
+    def test_a_missing_reason_and_summary_become_empty_strings(self):
+        con = self._ready_db()
+        self._ingest(con, "a", _NOW - timedelta(hours=1))
+
+        row = store.pending_articles(con, _NOW)[0]
+
+        self.assertEqual(row["reason"], "")
+        self.assertEqual(row["summary"], "")
+
+    def test_a_missing_publication_date_stays_absent(self):
+        con = self._ready_db()
+        store.upsert_article(
+            con, {"id": "a", "title": "Bare"}, None, _NOW - timedelta(hours=1)
+        )
+
+        self.assertIsNone(store.pending_articles(con, _NOW)[0]["published_at"])
+
+    def test_the_window_depends_on_the_instant_not_on_how_it_is_written(self):
+        con = self._ready_db()
+        self._ingest(con, "47h-old", _NOW - timedelta(hours=47))
+        two_hours_east = _NOW.astimezone(timezone(timedelta(hours=2)))
+
+        for label, when in (
+            ("utc", _NOW),
+            ("offset", two_hours_east),
+            ("naive", _NOW.replace(tzinfo=None)),
+        ):
+            with self.subTest(now=label):
+                pending = store.pending_articles(con, when)
+
+                self.assertEqual([row["id"] for row in pending], ["47h-old"])
+
+    def test_a_missing_snippet_becomes_an_empty_string(self):
+        con = self._ready_db()
+        store.upsert_article(
+            con, {"id": "a", "title": "Bare"}, None, _NOW - timedelta(hours=1)
+        )
+
+        self.assertEqual(store.pending_articles(con, _NOW)[0]["snippet"], "")
+
+    def test_a_legacy_backfilled_article_carries_a_usable_snippet(self):
+        seen_at = (_NOW - timedelta(hours=1)).isoformat()
+        con = self._migrated_legacy_db(seen=[("https://example.com/legacy", seen_at)])
+
+        row = store.pending_articles(con, _NOW)[0]
+
+        self.assertEqual(row["id"], "https://example.com/legacy")
+        self.assertEqual(row["snippet"], "")
+
+
 if __name__ == "__main__":
     unittest.main()
