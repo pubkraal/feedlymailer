@@ -71,6 +71,28 @@ class UsageTracker:
         )
 
 
+def _configured(cfg: dict, key: str, fallback: str) -> str:
+    section = cfg.get("anthropic") or {}
+    chosen = (section.get(key) or "").strip()
+
+    return chosen or fallback
+
+
+def fast_model(cfg: dict) -> str:
+    """The model for the high-volume stages: per-article extraction and relevance."""
+    return _configured(cfg, "model", SONNET)
+
+
+def deep_model(cfg: dict) -> str:
+    """The model for the judgement stages: adjudication, reconciliation, actions, prose.
+
+    Split from `fast_model` because these calls are rare and expensive to get wrong:
+    a bad adjudication merges two stories permanently, and a bad action reaches a
+    client. The volume stages are the opposite trade.
+    """
+    return _configured(cfg, "reasoning_model", OPUS)
+
+
 def build_client(api_key: str, timeout_s: float = 120.0) -> anthropic.Anthropic:
     """Return an Anthropic client with an explicit request timeout."""
     if not api_key:

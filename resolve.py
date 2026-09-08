@@ -718,6 +718,7 @@ def _place(
     pool: list[scoring.Candidate],
     run_id: int | None,
     now: datetime,
+    model: str,
     usage: llm.UsageTracker | None,
     budget: Budget,
 ) -> _Placement:
@@ -747,6 +748,7 @@ def _place(
             ranked=ranked,
             run_id=run_id,
             now=now,
+            model=model,
             usage=usage,
             budget=budget,
         )
@@ -782,6 +784,7 @@ def _adjudicated(
     ranked: list[scoring.Candidate],
     run_id: int | None,
     now: datetime,
+    model: str,
     usage: llm.UsageTracker | None,
     budget: Budget,
 ) -> _Placement:
@@ -805,7 +808,12 @@ def _adjudicated(
     }
     allowed = [candidate.event_id for candidate in ranked]
     answer = adjudicate(
-        client, article=article, candidates=ranked, blocks=blocks, usage=usage
+        client,
+        article=article,
+        candidates=ranked,
+        blocks=blocks,
+        model=model,
+        usage=usage,
     )
     choice = _choose(answer, allowed, _adjudication_prompt(article, ranked, blocks))
     judged = {
@@ -814,7 +822,7 @@ def _adjudicated(
         "reasoning": None if answer is None else answer.reasoning,
         "evidence": None if answer is None else answer.evidence,
         "evidence_verified": None if answer is None else int(choice.verified),
-        "model": llm.OPUS,
+        "model": model,
     }
 
     if choice.action == "match":
@@ -1249,6 +1257,7 @@ def _resolve(
         pool=pool,
         run_id=run_id,
         now=now,
+        model=llm.deep_model(cfg),
         usage=usage,
         budget=budget,
     )
@@ -1380,7 +1389,9 @@ def _one(
     budget: Budget,
 ) -> _Outcome | None:
     try:
-        extraction = extract.extract(client, article, usage=usage)
+        extraction = extract.extract(
+            client, article, model=llm.fast_model(cfg), usage=usage
+        )
 
         if extraction is None:
             log.warning("No usable extraction for article %s", article.get("id"))

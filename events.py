@@ -1175,6 +1175,7 @@ def _log_merge(
     method: str,
     answer: MergeProposal | None,
     verified: bool,
+    model: str,
 ) -> None:
     """Record the proposal, merged or not. A refused merge is what kb.py audit is for."""
     store.log_decision(
@@ -1200,7 +1201,7 @@ def _log_merge(
         reasoning=None if answer is None else answer.reasoning,
         evidence=None if answer is None else answer.evidence,
         evidence_verified=int(verified),
-        model=llm.OPUS,
+        model=model,
     )
 
 
@@ -1239,6 +1240,7 @@ def _proposed(
     *,
     winner: int,
     loser: int,
+    model: str,
     usage: llm.UsageTracker | None,
 ) -> tuple[MergeProposal | None, bool]:
     prompt = _reconcile_prompt(con, winner, loser)
@@ -1247,7 +1249,7 @@ def _proposed(
         system=RECONCILE_SYSTEM,
         prompt=prompt,
         schema=MergeProposal,
-        model=llm.OPUS,
+        model=model,
         usage=usage,
     )
 
@@ -1274,6 +1276,7 @@ def reconcile_events(
     *,
     run_id: int | None,
     now: datetime,
+    model: str = llm.OPUS,
     usage: llm.UsageTracker | None = None,
     limit: int = 10,
 ) -> int:
@@ -1305,12 +1308,13 @@ def reconcile_events(
                 method="chain_too_deep",
                 answer=None,
                 verified=False,
+                model=model,
             )
 
             continue
 
         answer, verified = _proposed(
-            con, client, winner=winner, loser=loser, usage=usage
+            con, client, winner=winner, loser=loser, model=model, usage=usage
         )
         agreed, decision, method = _verdict(answer, verified)
 
@@ -1329,6 +1333,7 @@ def reconcile_events(
             method=method,
             answer=answer,
             verified=verified,
+            model=model,
         )
 
     return merged

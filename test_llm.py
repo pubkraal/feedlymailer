@@ -684,3 +684,35 @@ class BuildClientTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class ModelSelectionTest(unittest.TestCase):
+    """The dual split is a decision in PLAN.md section 2; it must be configurable."""
+
+    def test_the_defaults_are_the_documented_split(self):
+        self.assertEqual(llm.fast_model({}), llm.SONNET)
+        self.assertEqual(llm.deep_model({}), llm.OPUS)
+
+    def test_each_model_is_configured_separately(self):
+        cfg = {"anthropic": {"model": "fast-1", "reasoning_model": "deep-1"}}
+
+        self.assertEqual(llm.fast_model(cfg), "fast-1")
+        self.assertEqual(llm.deep_model(cfg), "deep-1")
+
+    def test_configuring_one_does_not_change_the_other(self):
+        cfg = {"anthropic": {"model": "fast-1"}}
+
+        self.assertEqual(llm.fast_model(cfg), "fast-1")
+        self.assertEqual(llm.deep_model(cfg), llm.OPUS)
+
+    def test_a_blank_or_absent_section_falls_back(self):
+        for cfg in ({}, {"anthropic": {}}, {"anthropic": None}):
+            with self.subTest(cfg=cfg):
+                self.assertEqual(llm.fast_model(cfg), llm.SONNET)
+                self.assertEqual(llm.deep_model(cfg), llm.OPUS)
+
+    def test_an_empty_string_is_not_a_model(self):
+        cfg = {"anthropic": {"model": "", "reasoning_model": "   "}}
+
+        self.assertEqual(llm.fast_model(cfg), llm.SONNET)
+        self.assertEqual(llm.deep_model(cfg), llm.OPUS)

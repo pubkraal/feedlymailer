@@ -1053,6 +1053,31 @@ class _AdjudicatedTest(_ResolveTest):
 
         return rows[0]
 
+    def test_the_configured_reasoning_model_reaches_the_adjudicator(self):
+        """The wiring, not the helper: assert the model on the call that was made."""
+        client = _Client(_adjudication(verdict="NEW", event_id=None, confidence=0.2))
+
+        self._resolve(
+            client,
+            article=self.article,
+            extraction=self._extraction(),
+            cfg={"anthropic": {"model": "fast-x", "reasoning_model": "deep-x"}},
+        )
+
+        self.assertEqual({call["model"] for call in client.calls}, {"deep-x"})
+
+    def test_an_unconfigured_run_still_adjudicates_with_opus(self):
+        client = _Client(_adjudication(verdict="NEW", event_id=None, confidence=0.2))
+
+        self._resolve(
+            client,
+            article=self.article,
+            extraction=self._extraction(),
+            cfg={},
+        )
+
+        self.assertEqual({call["model"] for call in client.calls}, {llm.OPUS})
+
     def test_the_fixture_reaches_adjudication(self):
         found = resolve.candidates(
             self.con,

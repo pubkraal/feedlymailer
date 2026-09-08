@@ -1144,6 +1144,7 @@ def _one(
     event_id: int,
     run_id: int | None,
     now: datetime,
+    model: str,
     usage: llm.UsageTracker | None,
 ) -> ActionRun:
     row = events.event_row(con, event_id)
@@ -1153,7 +1154,9 @@ def _one(
 
         return ActionRun()
 
-    proposals = derive(client, con, event_id=event_id, now=now, usage=usage)
+    proposals = derive(
+        client, con, event_id=event_id, now=now, model=model, usage=usage
+    )
     # `_apply` runs even when the model gave nothing: the urgency sweep inside it
     # is derived from the ledger, so an event whose facts escalated still reaches
     # the reader through its standing actions when the API call failed.
@@ -1218,6 +1221,7 @@ def run(
                     event_id=event_id,
                     run_id=run_id,
                     now=now,
+                    model=llm.deep_model(cfg),
                     usage=usage,
                 ),
             )

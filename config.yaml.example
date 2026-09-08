@@ -6,7 +6,20 @@ debug: false  # Set to true to log full Claude prompts and responses
 
 anthropic:
   api_key: "sk-ant-..."          # or set ANTHROPIC_API_KEY env var
-  model: "claude-opus-4-7"       # Claude model to use for all API calls
+
+  # Two models, split by what a mistake costs (PLAN.md section 2).
+  #
+  # model            the high-volume stages: per-article extraction, and the
+  #                  legacy relevance/summary pipeline. Runs once per article,
+  #                  so it dominates the bill; a mistake costs one article.
+  # reasoning_model  the judgement stages: event adjudication, reconciliation,
+  #                  action derivation, dossier narrative. Rare, and expensive
+  #                  to get wrong — a bad adjudication merges two stories
+  #                  permanently, and a bad action reaches a client.
+  #
+  # Both are optional; omitting either uses the default shown.
+  model: "claude-sonnet-5"
+  reasoning_model: "claude-opus-4-8"
 
 # RSS/Atom feeds grouped by category.
 # Feed source names come from the feed's own <title> element.

@@ -648,7 +648,9 @@ def _reconcile(con, cfg: dict, client, run_id: int, now: datetime, usage) -> int
     if not _reconcile_due(con, cfg, now):
         return 0
 
-    merged = events.reconcile_events(con, client, run_id=run_id, now=now, usage=usage)
+    merged = events.reconcile_events(
+        con, client, run_id=run_id, now=now, model=llm.deep_model(cfg), usage=usage
+    )
     store.log_decision(
         con,
         run_id=run_id,
@@ -703,7 +705,7 @@ def _emit(
 
         return False
 
-    model = cfg.get("anthropic", {}).get("model", llm.SONNET)
+    model = llm.fast_model(cfg)
 
     unscored = [a for a in pending if a["relevant"] is None]
     if unscored:

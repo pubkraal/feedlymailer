@@ -2776,6 +2776,65 @@ class AggregateRepairTest(_DigestRun):
         self.assertEqual([row["articles_relevant"] for row in kept], [99])
 
 
+class ConfiguredModelTest(_DigestRun):
+    """The dual split is a config decision; assert what actually reaches the API.
+
+    Wiring like this is exactly the kind that passes every unit test while being
+    disconnected — three phases of this project lost a function that way — so this
+    asserts the model on the call, not the value of a helper.
+    """
+
+    FAST = "fast-test-model"
+    DEEP = "deep-test-model"
+
+    def setUp(self):
+        super().setUp()
+        self.cfg = _cfg(
+            anthropic={
+                "api_key": "test-key",
+                "model": self.FAST,
+                "reasoning_model": self.DEEP,
+            }
+        )
+        self.fetched = [_reported("a1")]
+        self.client = _FakeClient(
+            scores={"a1": True},
+            summaries={"a1": "One thing."},
+            intro="An intro.",
+            extractions={"Title a1": _extraction()},
+        )
+
+    def _models_for(self, route):
+        return {call["model"] for call in self.client.kwargs_for(route)}
+
+    def test_the_volume_stages_use_the_fast_model(self):
+        self.run_digest(IN_WINDOW)
+
+        for route in ("extract", "relevance", "summary"):
+            with self.subTest(route=route):
+                self.assertEqual(self._models_for(route), {self.FAST})
+
+    def test_the_judgement_stages_use_the_reasoning_model(self):
+        self.run_digest(IN_WINDOW)
+
+        self.assertEqual(self._models_for("derive"), {self.DEEP})
+
+    def test_neither_default_leaks_through_when_both_are_configured(self):
+        self.run_digest(IN_WINDOW)
+
+        used = {call["model"] for _, call in self.client.calls}
+        self.assertNotIn(llm.SONNET, used)
+        self.assertNotIn(llm.OPUS, used)
+
+    def test_an_unconfigured_run_falls_back_to_the_documented_split(self):
+        self.cfg = _cfg(anthropic={"api_key": "test-key"})
+
+        self.run_digest(IN_WINDOW)
+
+        self.assertEqual(self._models_for("extract"), {llm.SONNET})
+        self.assertEqual(self._models_for("derive"), {llm.OPUS})
+
+
 class InvisibilityTest(_DigestRun):
     """Phases 2 and 3 are invisible: nothing they build may reach the client email."""
 
